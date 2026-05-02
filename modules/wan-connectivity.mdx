@@ -1,0 +1,282 @@
+---
+title: "WAN Connectivity Checker: Active and Passive Monitoring"
+description: "RDK-B WAN connectivity checker: active probe threads, passive DNS capture, query-now requests, and RBus event publishing for WAN failover coordination."
+---
+
+The **WAN Connectivity Checker** validates internet reachability by combining two complementary monitoring strategies: a passive thread that captures DNS response packets off the wire, and an active thread that periodically sends DNS queries and waits for replies. A third on-demand path — the query-now thread — provides immediate connectivity validation for external callers. All three threads share the same interface configuration and publish results via RBus, enabling WAN Manager and other components to react to connectivity state changes without polling.
+
+<CardGroup cols={2}>
+  <Card title="Passive monitor" icon="eye">
+    Captures DNS response packets using libpcap with a BPF filter for `udp src port 53`, updating connectivity status without generating traffic.
+  </Card>
+  <Card title="Active monitor" icon="radio">
+    Periodically sends DNS queries and measures response time. Fires at the configured `ActiveMonitorInterval`.
+  </Card>
+  <Card title="Query-now thread" icon="zap">
+    On-demand DNS query for immediate connectivity validation. Spawned per request via `wancnctvty_chk_querynow_thread`.
+  </Card>
+  <Card title="RBus event publishing" icon="bell">
+    Publishes `MonitorResult` and `QueryNowResult` changes via `WANCNCTVTYCHK_PublishEvent` to notify WAN Manager and failover logic.
+  </Card>
+</CardGroup>
+
+## Architecture overview
+
+The checker is initialised by `CosaWanCnctvtyChk_Init()` and maintains a linked list of `WANCNCTVTY_CHK_GLOBAL_INTF_INFO` entries — one per monitored WAN interface. Each entry carries its own thread IDs, DNS server lists, and per-interface configuration.
+
+```
+CosaWanCnctvtyChk_Init
+        │
+        ├─── CosaWanCnctvtyChk_Init_URLTable   (populate test URL list)
+        │
+        └─── CosaWanCnctvtyChk_Init_Intf       (per interface: name, alias, DNS servers, gateways)
+                    │
+                    ├─── wancnctvty_chk_start_passive  ──► wancnctvty_chk_passive_thread
+                    ├─── wancnctvty_chk_start_active   ──► wancnctvty_chk_active_thread
+                    └─── wancnctvty_chk_start_querynow ──► wancnctvty_chk_querynow_thread (on demand)
+```
+
+## Global interface database
+
+The `WANCNCTVTY_CHK_GLOBAL_INTF_INFO` structure is the runtime state record for each monitored interface:
+
+```c
+typedef struct _WANCNCTVTY_CHK_GLOBAL_INTF_INFO {
+    COSA_DML_WANCNCTVTY_CHK_INTF_INFO            IPInterface;
+    PCOSA_DML_WANCNCTVTY_CHK_IPv4DNSSRV_INFO     IPv4DnsServerList;
+    PCOSA_DML_WANCNCTVTY_CHK_IPv6DNSSRV_INFO     IPv6DnsServerList;
+    unsigned int                                  IPv4DnsServerCount;
+    unsigned int                                  IPv6DnsServerCount;
+    BOOL                                          Dns_configured;
+    pthread_t                                     wancnctvychkpassivethread_tid;
+    BOOL                                          PassiveMonitor_Running;
+    pthread_t                                     wancnctvychkactivethread_tid;
+    BOOL                                          ActiveMonitor_Running;
+    pthread_t                                     wancnctvychkquerynowthread_tid;
+    BOOL                                          QueryNow_Running;
+    struct _WANCNCTVTY_CHK_GLOBAL_INTF_INFO      *next;
+} WANCNCTVTY_CHK_GLOBAL_INTF_INFO, *PWANCNCTVTY_CHK_GLOBAL_INTF_INFO;
+```
+
+The `IPInterface` field carries per-interface configuration parameters:
+
+```c
+typedef struct _COSA_DML_WANCNCTVTY_CHK_INTF_TABLE {
+    BOOL   Enable;
+    UCHAR  Alias[MAX_INTF_NAME_SIZE];          /* "primary" or "backup" */
+    UCHAR  InterfaceName[MAX_INTF_NAME_SIZE];   /* e.g. "erouter0" */
+    BOOL   PassiveMonitor;
+    ULONG  PassiveMonitorTimeout;              /* milliseconds */
+    BOOL   ActiveMonitor;
+    ULONG  ActiveMonitorInterval;             /* milliseconds */
+    ULONG  MonitorResult;                     /* monitor_result_t */
+    BOOL   QueryNow;
+    ULONG  QueryNowResult;                    /* querynow_result_t */
+    ULONG  QueryTimeout;                      /* milliseconds */
+    ULONG  QueryRetry;
+    UCHAR  RecordType[MAX_RECORD_TYPE_SIZE];   /* "A+AAAA", "A", "AAAA" */
+    UCHAR  ServerType[MAX_SERVER_TYPE_SIZE];   /* "IPv4+IPv6", "IPv4", "IPv6" */
+    ULONG  InstanceNumber;
+    UCHAR  IPv4Gateway[IPv4_STR_LEN];
+    UCHAR  IPv6Gateway[IPv6_STR_LEN];
+    ...
+} COSA_DML_WANCNCTVTY_CHK_INTF_INFO;
+```
+
+## Default configuration values
+
+| Parameter | Default | Constant |
+|-----------|---------|----------|
+| Interface enable | `TRUE` | `DEF_INTF_ENABLE` |
+| Passive monitor (primary) | `TRUE` | `DEF_PASSIVE_MONITOR_PRIMARY_ENABLE` |
+| Passive monitor (backup) | `FALSE` | `DEF_PASSIVE_MONITOR_BACKUP_ENABLE` |
+| Passive monitor timeout | 12,000 ms | `DEF_PASSIVE_MONITOR_TIMEOUT` |
+| Active monitor (primary) | `TRUE` | `DEF_ACTIVE_MONITOR_PRIMARY_ENABLE` |
+| Active monitor (backup) | `FALSE` | `DEF_ACTIVE_MONITOR_BACKUP_ENABLE` |
+| Active monitor interval | 12,000 ms | `DEF_ACTIVE_MONITOR_INTERVAL` |
+| Query timeout | 10,000 ms | `DEF_QUERY_TIMEOUT` |
+| Query retry | 1 | `DEF_QUERY_RETRY` |
+| Record type | `"A+AAAA"` | `DEF_QUERY_RECORDTYPE` |
+| Server type | `"IPv4+IPv6"` | `DEF_QUERY_SERVERTYPE` |
+| Default test URL | `"www.google.com"` | `DEFAULT_URL` |
+
+## Passive monitor thread
+
+`wancnctvty_chk_passive_thread` (function declaration in `cosa_wanconnectivity_operations.h`) uses libpcap and libev to capture DNS responses without disturbing network traffic:
+
+```c
+void *wancnctvty_chk_passive_thread(void *arg);
+```
+
+The thread opens a pcap capture on the named interface with the pre-compiled BPF filter `dns_packet_filter` (matches `udp src port 53`). It uses a libev I/O watcher (`ev_io evio`) for packet arrival events and a background timer (`ev_timer bgtimer`) for timeout detection.
+
+```c
+typedef struct _wan_chk_passive_monitor {
+    struct ev_loop     *loop;
+    ev_io               evio;          /* libev I/O event handler */
+    ev_stat             stop_passive;  /* file watcher to stop monitor */
+    ev_timer            bgtimer;       /* background DNS response timer */
+    pcap_t             *pcap;
+    int                 pcap_fd;
+    struct bpf_program  bpf_fp;
+    ULONG               InstanceNumber;
+    UCHAR               InterfaceName[MAX_INTF_NAME_SIZE];
+    BOOL                IsPrimary;
+    BOOL                doInfoLogOnce;
+} WAN_CNCTVTY_CHK_PASSIVE_MONITOR;
+```
+
+When `PassiveMonitorTimeout` elapses without a DNS response, the thread calls `wancnctvty_chk_monitor_result_update()` with `MONITOR_RESULT_DISCONNECTED`. An incoming DNS response resets the timer and updates the result to `MONITOR_RESULT_CONNECTED`.
+
+## Active monitor thread
+
+`wancnctvty_chk_active_thread` sends DNS queries at each `ActiveMonitorInterval` tick:
+
+```c
+void *wancnctvty_chk_active_thread(void *arg);
+```
+
+```c
+typedef struct _wan_chk_active_monitor {
+    struct ev_loop  *loop;
+    ev_timer         actvtimer;           /* periodic query trigger */
+    ev_stat          pause_actv_mntr;     /* file watcher for pause requests */
+    UCHAR            InterfaceName[MAX_INTF_NAME_SIZE];
+} WAN_CNCTVTY_CHK_ACTIVE_MONITOR;
+```
+
+The active monitor can be paused by another component creating the file `/tmp/actv_mon_pause_<ifname>`. The `pause_actv_mntr` libev stat watcher fires when this file appears, stopping the query loop until the file is removed.
+
+Queries are constructed by `wancnctvty_chk_frame_and_send_query()`, which selects from the URL list in `Device.Diagnostics.X_RDK_DNSInternet.TestURL.*` and sends raw DNS packets via `send_query_create_raw_skt` or standard UDP sockets via `send_query_create_udp_skt`.
+
+## Query-now thread
+
+`wancnctvty_chk_querynow_thread` provides immediate on-demand validation:
+
+```c
+void *wancnctvty_chk_querynow_thread(void *arg);
+```
+
+It is spawned by `wancnctvty_chk_start_querynow()` when `Device.Diagnostics.X_RDK_DNSInternet.WANInterface.{i}.QueryNow` is set to `TRUE`. The thread copies its context from the global interface record via `wancnctvty_chk_copy_ctxt_data()`, performs a single DNS probe cycle, and updates `QueryNowResult` before exiting.
+
+Result values for query-now operations:
+
+| Value | Meaning |
+|-------|---------|
+| `QUERYNOW_RESULT_UNKNOWN` | No result yet |
+| `QUERYNOW_RESULT_CONNECTED` | DNS query succeeded |
+| `QUERYNOW_RESULT_DISCONNECTED` | DNS query failed |
+| `QUERYNOW_RESULT_BUSY` | A query is already in progress |
+
+## RBus event publishing
+
+Connectivity state changes are published via `WANCNCTVTYCHK_PublishEvent`:
+
+```c
+rbusError_t WANCNCTVTYCHK_PublishEvent(
+    char    *event_name,
+    uint32_t eventNewData,
+    uint32_t eventOldData);
+```
+
+This is called from both `wancnctvty_chk_monitor_result_update()` and `wancnctvty_chk_querynow_result_update()` whenever the `MonitorResult` or `QueryNowResult` value changes. Subscribers (primarily WAN Manager) receive the old and new `monitor_result_t` values and can take failover action without polling.
+
+Monitor result values:
+
+| Value | Meaning |
+|-------|---------|
+| `MONITOR_RESULT_UNKNOWN` | Initial state, not yet determined |
+| `MONITOR_RESULT_CONNECTED` | Interface has WAN connectivity |
+| `MONITOR_RESULT_DISCONNECTED` | Interface has lost WAN connectivity |
+
+## Thread lifecycle management
+
+Start and stop functions operate on per-interface threads by service type:
+
+```c
+ANSC_STATUS wancnctvty_chk_start_threads(ULONG InstanceNumber, service_type_t type);
+ANSC_STATUS wancnctvty_chk_stop_threads(ULONG InstanceNumber,  service_type_t type);
+```
+
+`service_type_t` selects which threads to control:
+
+| Enum | Value | Effect |
+|------|-------|--------|
+| `PASSIVE_MONITOR_THREAD` | 0 | Start/stop passive thread only |
+| `ACTIVE_MONITOR_THREAD` | 1 | Start/stop active thread only |
+| `QUERYNOW_THREAD` | 2 | Start/stop query-now thread only |
+| `PASSIVE_ACTIVE_MONITOR_THREADS` | 3 | Start/stop both passive and active |
+| `ALL_THREADS` | 4 | Start/stop all three threads |
+
+## Configuration change handling
+
+The bitmask `cfg_change_bitmask_t` tracks which configuration fields have changed, so only affected threads are restarted:
+
+```c
+typedef enum _cfg_change_bitmask {
+    INTF_CFG_ENABLE          = (1 << 0),
+    INTF_CFG_PASSIVE_ENABLE  = (1 << 1),
+    INTF_CFG_PASSIVE_TIMEOUT = (1 << 2),
+    INTF_CFG_ACTIVE_ENABLE   = (1 << 3),
+    INTF_CFG_ACTIVE_INTERVAL = (1 << 4),
+    INTF_CFG_QUERYNOW_ENABLE = (1 << 5),
+    INTF_CFG_QUERY_TIMEOUT   = (1 << 6),
+    INTF_CFG_QUERY_RETRY     = (1 << 7),
+    INTF_CFG_RECORDTYPE      = (1 << 8),
+    INTF_CFG_SERVERTYPE      = (1 << 9),
+    INTF_CFG_ALL             = 0xFFFF,
+} cfg_change_bitmask_t;
+```
+
+When a TR-181 parameter write arrives, the DML handler sets the appropriate bits in `Cfg_bitmask` before calling `wancnctvty_chk_dml_process_change()`, which evaluates the mask and restarts only the affected threads.
+
+## DNS query implementation
+
+The `struct query` structure carries the per-query parameters used by both raw socket and UDP socket paths:
+
+```c
+struct query {
+    char         ifname[MAX_INTF_NAME_SIZE];
+    char         ns[MAX_URL_SIZE];          /* nameserver address */
+    unsigned int skt_family;                /* AF_INET or AF_INET6 */
+    ULONG        query_timeout;
+    unsigned int query_retry;
+    unsigned int query_count;
+    recordtype_t rqstd_rectype;
+    char         IPv4Gateway[IPv4_STR_LEN];
+    char         IPv6Gateway[IPv6_STR_LEN];
+};
+```
+
+`send_query` transmits DNS requests and `process_resp` validates responses. DNS responses are parsed by `dns_parse()` to verify that the reply contains valid A or AAAA records for the queried URL.
+
+<Note>
+The checker validates WAN connectivity at the DNS resolution layer, not just L3 reachability. A link that is up but whose DNS is unreachable will correctly be reported as `MONITOR_RESULT_DISCONNECTED`.
+</Note>
+
+## Active gateway subscription
+
+`CosaWanCnctvtyChk_SubscribeActiveGW()` subscribes to `Device.X_RDK_GatewayManagement.ActiveGateway` via RBus. When the active gateway changes (failover event), `handle_actv_status_event()` is called to update the monitoring context and restart threads for the newly active interface.
+
+```c
+ANSC_STATUS CosaWanCnctvtyChk_SubscribeActiveGW(void);
+ANSC_STATUS CosaWanCnctvtyChk_UnSubscribeActiveGW(void);
+void        handle_actv_status_event(BOOL new_status);
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Self-heal engine" href="/modules/self-heal">
+    Gateway ping tests and corrective actions that complement DNS-based monitoring.
+  </Card>
+  <Card title="RBus events reference" href="/configuration/rbus-events">
+    MonitorResult and QueryNowResult event topic paths and subscriber list.
+  </Card>
+  <Card title="TR-181 parameters" href="/configuration/tr181-parameters">
+    Full parameter reference for `Device.Diagnostics.X_RDK_DNSInternet.*`.
+  </Card>
+  <Card title="HAL integration" href="/configuration/hal-integration">
+    Platform HAL APIs used for interface statistics and gateway discovery.
+  </Card>
+</CardGroup>

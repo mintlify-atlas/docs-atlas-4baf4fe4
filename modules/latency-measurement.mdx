@@ -1,0 +1,201 @@
+---
+title: "Latency Measurement: Per-Device QoS and Performance"
+description: "Measure per-device TCP latency for QoS and performance optimization using passive packet sniffing and the xNetSniffer and xNetDP subsystems."
+---
+
+The Latency Measurement module provides per-device network latency analysis for QoS and performance optimization on RDK-B broadband gateways. It combines passive TCP packet sniffing with active data processing to compute WAN-side and LAN-side latency for every connected client, enabling operators and subsystems to make routing and prioritization decisions based on real measured performance data.
+
+## Architecture Overview
+
+The module is organized into three cooperating subsystems under `source/LatencyMeasurement/`:
+
+| Subsystem | Directory | Role |
+|-----------|-----------|------|
+| **ServiceMonitor** | `ServiceMonitor/` | Lifecycle management thread; starts, monitors, and restarts xNetDP and xNetSniffer |
+| **xNetSniffer** | `xNetSniffer/` | Passive packet capture process; sniffs TCP SYN/SYN-ACK/ACK sequences on the LAN interface |
+| **xNetDP** | `xNetDP/` | Data processor; correlates captured packets, computes latency, and publishes reports via RBus |
+| **TR-181 Layer** | `TR-181/` | Data model and RBus handler; exposes configuration and TCP stats over `Device.QOS.X_RDK_LatencyMeasure.*` |
+
+### How It Works
+
+The system measures TCP handshake latency by correlating three packet timestamps for each connection:
+
+- **SYN** — client initiates connection (LAN side)
+- **SYN-ACK** — server responds (WAN side)
+- **ACK** — client completes handshake (LAN side)
+
+WAN-side latency is computed as `SYN-ACK timestamp − SYN timestamp`. LAN-side latency is `ACK timestamp − SYN-ACK timestamp`. Both are stored per MAC address in hash tables (`Ipv4HashLatencyTable` and `Ipv6HashLatencyTable`), supporting up to 50 simultaneous clients (`MAX_NUM_OF_CLIENTS`).
+
+```c
+// xNetDP.c — latency computation
+timeval_subtract(&diff_time, &t2, &t1);  // WAN latency: SYN-ACK - SYN
+hashArray[hashIndex].latency_sec  = diff_time.tv_sec;
+hashArray[hashIndex].latency_usec = diff_time.tv_usec;
+
+timeval_subtract(&diff_time, &t3, &t2);  // LAN latency: ACK - SYN-ACK
+hashArray[hashIndex].Lan_latency_sec  = diff_time.tv_sec;
+hashArray[hashIndex].Lan_latency_usec = diff_time.tv_usec;
+```
+
+Reports include minimum, maximum, aggregated, and optional percentile latency values per client MAC per reporting interval.
+
+### Percentile Calculation
+
+When `PercentileCalc_Enable` is set to `true`, xNetDP accumulates up to `MAX_SAMPLE` (50) samples per client and computes a configurable percentile (default: 99th percentile, optionally 95th when `ENABLE_95th_PERCENTILE` is defined) using an in-place quicksort. Sample aging is tracked to discard stale measurements.
+
+## Thread Model
+
+<Accordion title="ServiceMonitor thread details">
+
+`LatencyMeasurement_MonitorService()` is the primary background thread (registered as `MONITOR_PTHREAD_ID`). It:
+
+1. Waits until device uptime exceeds **900 seconds** (15 minutes) before starting services, allowing the system to stabilize after boot.
+2. Spawns a `SysEventHandlerThrd_for_Monitorservice` thread (`SYSEVENT_PTHREAD_ID`) that subscribes to network state events.
+3. Calls `MonitorLatencyMeasurementServices()` on startup and then re-checks every **300 seconds** (`TIMERINTERVEL`) using a predicate-guarded `pthread_cond_timedwait`.
+4. Exits and self-detaches when `latencyMeasurementCount` reaches zero (all IPv4 and IPv6 consumers disabled).
+
+A third auxiliary thread (`WAIT_FOR_MONITOR_FREE_PTHREAD_ID`) is created by `UpdateLatencyMeasurement_EnableCount()` when a TR-181 enable/disable change arrives while the monitor thread is busy. It waits up to **30 seconds** (`TIMER_VALUE`) for the monitor to become free before applying the change.
+
+</Accordion>
+
+### Sysevent Subscriptions
+
+The sysevent handler thread monitors the following events to react to network topology changes:
+
+| Sysevent | Action on Change |
+|----------|-----------------|
+| `bridge_mode` | Stops all services in bridge mode; restarts in router mode |
+| `lan_ip_config_modified` | Restarts IPv4 sniffer after a 10-second stabilization delay |
+| `lan_prefix` / `ipv6_prefix` | Restarts IPv6 sniffer with updated prefix |
+| `current_wan_ifname` | Restarts all services with the new WAN interface |
+| `current_wan_mode_update` | Restarts all services for the new WAN mode |
+| `LatencyMeasure_Disable` | Signals monitor thread to exit |
+| `LatencyMeasure_PercentileCalc_Enable` | Restarts xNetDP with percentile mode change |
+
+<Note>
+The `LAN_PREFIX_SYSEVENT` constant is set to `ipv6_prefix` on HUB4, SR213, SCER11BEL, and SCXF11BFL platforms (where `lan_prefix` and `ipv6_prefix` have the same value). All other platforms use `lan_prefix`.
+</Note>
+
+## TR-181 Data Model
+
+All latency measurement parameters are exposed under the `Device.QOS.X_RDK_LatencyMeasure.*` namespace via RBus:
+
+| TR-181 Parameter | Type | Description |
+|------------------|------|-------------|
+| `Device.QOS.X_RDK_LatencyMeasure_IPv4Enable` | Boolean | Enable IPv4 latency measurement |
+| `Device.QOS.X_RDK_LatencyMeasure_IPv6Enable` | Boolean | Enable IPv6 latency measurement |
+| `Device.QOS.X_RDK_LatencyMeasure_TCP_ReportInterval` | UInt32 | Report interval in minutes (valid range: 1–1440; default: 15) |
+| `Device.QOS.X_RDK_LatencyMeasure_TCP_Stats_Report` | String | Comma-delimited latency report; max 1 MB (`MAX_TCP_STATS_REPORT_SIZE`) |
+| `Device.QOS.X_RDK_LatencyMeasure_PercentileCalc_Enable` | Boolean | Enable percentile latency calculation |
+
+The `latencyMeasurementCount` counter (persisted in syscfg as `LatencyMeasure_EnableCount`) tracks how many consumers (IPv4 + IPv6) have enabled latency measurement. The monitor thread runs only while this count is greater than zero.
+
+### syscfg Parameters
+
+| syscfg Key | Purpose |
+|------------|---------|
+| `LatencyMeasure_IPv4Enable` | Persisted IPv4 enable state |
+| `LatencyMeasure_IPv6Enable` | Persisted IPv6 enable state |
+| `LatencyMeasure_TCPReportInterval` | Persisted report interval |
+| `LatencyMeasure_EnableCount` | Active consumer count; survives reboots |
+| `LatencyMeasure_PercentileCalc_Enable` | Persisted percentile enable state |
+
+## Initialization
+
+`LatencyMeasurementInit()` is called during TandD component startup (see the initialization sequence in the architecture documentation):
+
+```c
+// lowlatency_apis.c
+void LatencyMeasurementInit()
+{
+    LatencyMeasurementRbusInit();    // Register TR-181 parameters with RBus
+    initLatencyMeasurementInfo();    // Load config from syscfg, allocate TCP stats buffer
+    LatencyMeasurement_SyseventInit(); // Open sysevent connection as "CcspTandDSsp"
+    syscfg_get(NULL, LATENCY_MEASUREMENT_ENABLE_COUNT, Count, sizeof(Count));
+    latencyMeasurementCount = atoi(Count);
+    if (latencyMeasurementCount > 0)
+    {
+        LatencyMeasurement_Config_Init(); // Spawn LatencyMeasurement_MonitorService thread
+    }
+}
+```
+
+`initLatencyMeasurementInfo()` allocates a 1 MB buffer for TCP stats reports and loads the four boolean and integer parameters from syscfg into the `LowLatencyInfo` structure.
+
+<Note>
+The `DEVICE_PRIORITIZATION_ENABLED` build flag enables the Device Prioritization module, which reads the `Device.QOS.X_RDK_DscpControlPerClient.ActiveRules` parameter — a pipe-delimited list of MAC/action/DSCP tuples — that xNetDP uses to identify and prioritize tracked MAC addresses. Latency data for those priority MACs is always placed at the front of the hash latency tables.
+</Note>
+
+## Log Output
+
+xNetDP writes priority MAC tracking events to `/rdklogs/logs/LatencyLog.txt`:
+
+```c
+#define PRIORITY_MACS_LOG_FILE "/rdklogs/logs/LatencyLog.txt"
+```
+
+Log entries use the format `YYMMDD-HH:MM:SS.usec PRIORITY_MACS_LOG : <message>` and record events such as priority MAC entries being found, swapped to correct indices, or added to a full latency table.
+
+## Enabling Latency Measurement
+
+<Steps>
+  <Step title="Confirm the build includes latency measurement">
+    The Latency Measurement module is always compiled. However, the `DEVICE_PRIORITIZATION_ENABLED` build flag (`--enable-device_prioritization`) is required to enable priority MAC tracking within xNetDP.
+  </Step>
+  <Step title="Enable IPv4 and/or IPv6 measurement via TR-181">
+    Set the enable parameter through RBus or dmcli:
+
+    ```bash
+    dmcli eRT setv Device.QOS.X_RDK_LatencyMeasure_IPv4Enable bool true
+    dmcli eRT setv Device.QOS.X_RDK_LatencyMeasure_IPv6Enable bool true
+    ```
+
+    Setting either parameter calls `UpdateLatencyMeasurement_EnableCount()`, which increments `latencyMeasurementCount` and — if this is the first consumer — spawns the `LatencyMeasurement_MonitorService` thread.
+  </Step>
+  <Step title="Configure the reporting interval">
+    Set the report interval in minutes (1–1440):
+
+    ```bash
+    dmcli eRT setv Device.QOS.X_RDK_LatencyMeasure_TCP_ReportInterval uint 15
+    ```
+
+    A change in report interval causes `MonitorLatencyMeasurementServices()` to `killall xNetDP` and restart it with the new `-i` value (converted to seconds: `interval * 60`).
+  </Step>
+  <Step title="Optionally enable percentile calculation">
+    ```bash
+    dmcli eRT setv Device.QOS.X_RDK_LatencyMeasure_PercentileCalc_Enable bool true
+    ```
+
+    This propagates via sysevent `LatencyMeasure_PercentileCalc_Enable` to restart all services in percentile mode.
+  </Step>
+  <Step title="Read the TCP stats report">
+    After one reporting interval, read the accumulated latency data:
+
+    ```bash
+    dmcli eRT getv Device.QOS.X_RDK_LatencyMeasure_TCP_Stats_Report
+    ```
+
+    The report is a semicolon-separated list of per-MAC records. Each record contains MAC address, number of flows, SYN-ACK min/max/avg/percentile latency (microseconds), and ACK min/max/avg/percentile latency.
+  </Step>
+</Steps>
+
+<Warning>
+The monitor thread defers startup until device uptime exceeds 900 seconds. No latency data will be collected in the first 15 minutes after boot even when measurement is enabled.
+</Warning>
+
+## Related Topics
+
+<CardGroup cols={2}>
+  <Card title="Device Prioritization" href="/modules/device-prioritization">
+    How priority MAC addresses are configured and affect latency table ordering
+  </Card>
+  <Card title="TR-181 Parameters" href="/configuration/tr181-parameters">
+    Full reference for all TR-181 data model parameters
+  </Card>
+  <Card title="RBus Events" href="/configuration/rbus-events">
+    RBus event topics published by the latency measurement subsystem
+  </Card>
+  <Card title="Build Flags" href="/configuration/build-flags">
+    DEVICE_PRIORITIZATION_ENABLED and other build-time options
+  </Card>
+</CardGroup>

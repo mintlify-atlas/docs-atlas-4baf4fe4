@@ -1,0 +1,270 @@
+---
+title: "RDK-B Test and Diagnostic Component Version History"
+description: "Full version history for CcspTandDSsp covering releases 1.0.0 through 2.4.0, with bug fixes, new features, platform changes, and self-heal improvements."
+---
+
+All notable changes to the Test and Diagnostic component are documented here. Dates are in UTC. The project follows semantic versioning; patch releases contain bug fixes, minor releases add backward-compatible features, and major releases may include structural changes.
+
+The source of record is [`CHANGELOG.md`](https://github.com/rdkcentral/test-and-diagnostic/blob/develop/CHANGELOG.md) in the repository.
+
+---
+
+## 2.4.0
+
+<Note>
+This is the current latest release. No release date is recorded in the changelog for this version.
+</Note>
+
+**Changes:**
+
+- **EPON disconnection reboot fix** (XF10-586, PR #164): Resolved an issue where a physical EPON disconnection triggered an unexpected device reboot. The self-heal logic now correctly skips reboot-triggering paths for `WAN_TYPE=EPON` events.
+- **Selfheal uptime logging** (RDKB-64373, PR #170): Self-heal scripts triggered before 15 minutes of uptime now log the uptime value and triggering reason explicitly. This improves post-mortem diagnosis of premature self-heal activations.
+- **IDM discovery self-heal support** (LTE-2907, PR #166): Added self-heal handling for IDM discovery failures on LTE platforms, complementing the IDM continuous-restart fix from release 1.2.1.
+
+---
+
+## 2.3.0
+
+> 1 April 2026
+
+**Changes:**
+
+- **Memory compaction post bootup** (TCXB8-4000, PR #154): Memory compaction is now triggered automatically after device bootup to reduce early memory fragmentation and improve long-term stability.
+- **check_memory_health.sh factory reset fix** (RDKB-64241, PR #165): Resolved errors in `check_memory_health.sh` that occurred after a factory reset when syscfg entries such as `MinMemoryThreshold_Value` were not yet populated.
+- **LTE self-heal improvements**:
+  - (LTE-2901, PR #162): Fixed `LTE_DOWN` reboot events that were incorrectly triggered when the `br-home` bridge interface was unavailable.
+  - (LTE-2902, PR #163): Fixed `CCSP_Message_Bus_Init failed` errors in XLE self-heal that prevented the self-heal scripts from executing.
+- **Ethernet client fix** (XB9-1022, PR #157): Fixed an issue where Ethernet clients stopped reporting after an upgrade to firmware 8.3p3s1, caused by Ethernet interface 1 going down unexpectedly.
+- **Router mode crash fix** (RDKB-63581, PR #149): Resolved a `CcspTandDSsp` crash observed when switching to router mode.
+
+---
+
+## 2.2.2
+
+> 23 March 2026
+
+**Changes:**
+
+- **SelfHeal scripts moved to Cron** (RDKB-63415, PRs #143, #152): Self-heal script execution mode can now be set to `CRON` via `boot_mode.sh`, replacing the long-running background daemon approach for platforms that support it.
+- **Cron mode process count fix** (RDKB-64036, PR #156): Fixed a defect on Sky platforms where many self-heal processes accumulated simultaneously when the device was in cron mode. The fix ensures only one instance of each script runs at a time.
+- **QCOM platform bug fixes** (RDKCOM-5510 / RDKBDEV-3365, PR #94): Multiple bug fixes for Qualcomm IPQ platform support.
+
+---
+
+## 2.2.1
+
+> 4 March 2026
+
+**Changes:**
+
+- **5G radio disable fix** (TCXB8-3920, PR #145): Resolved an issue on XB8 (Rogers) where the 5 GHz radio was not disabling when set to disabled state via TR-181.
+- **Aggressive self-heal uptime updated** (RDKB-63697, PR #144): The minimum uptime before aggressive self-heal activates has been updated to 5 minutes in cron mode.
+- **High memory fragmentation fix** (RDKB-63419, PR #126): Improved `CpuMemFrag` detection and compaction triggering to handle high memory fragmentation conditions more reliably.
+- **RATS TAD updates** (RDKB-63472, PR #140): Updates to RATS (Remote Automated Test Suite) test data model support.
+- **Dibbler-server fix** (RDKB-63584, PR #137): Fixed an issue where `dibbler-server` was not running when `DHCPMANAGER` was enabled.
+- **Move SelfHeal scripts to Cron** (RDKB-63415, PR #135): Initial implementation of cron-based script scheduling.
+- **Coverity code updates** (RDKB-63017 / RDKB-63018, PR #132): Native build support and code fixes for Coverity static analysis.
+
+---
+
+## 2.2.0
+
+> 18 February 2026
+
+**Changes:**
+
+- **Native build for Coverity** (RDKB-63017 / RDKB-63018, PR #129): Added Git submodule support enabling native (non-cross-compiled) builds for Coverity static analysis integration in CI pipelines.
+
+---
+
+## 2.1.0
+
+> 4 February 2026
+
+**Changes:**
+
+- **Aggressive self-heal for ECCO** (RDKB-60014, PR #121): Enabled the aggressive self-heal mechanism for ECCO-class platforms, which activates a more frequent recovery cycle in the first few minutes after boot.
+- **SSH access fix** (XER10-2466, PR #120): Fixed an issue preventing SSH access on XER10 platform devices.
+- **Coverity code updates** (RDKB-63017 / RDKB-63018, PRs #115, #122): Continued native build and code quality improvements for Coverity.
+- **Speed Test improvements** (SHARMAN-3882, PR #108): Fixed Speed Test execution via the Ngas tool where the diagnostic state was not updating correctly.
+
+---
+
+## 2.0.1
+
+> 21 January 2026
+
+**Changes:**
+
+- **br403noaddr fix** (TCXB8-3861, PR #109): Corrected the self-heal logic that was over-counting `SYS_INFO_br403noaddr` events and triggering unnecessary reboots.
+- **XB9 HCM model support** (XB9-827 / XB9-802, PR #98): Added XB9 model recognition in Test and Diagnostic to support HCM (Home Connectivity Monitor) integration.
+- **XER10 fix** (Feature/xer10-2466, PR #101): Additional fixes for XER10 platform.
+
+---
+
+## 2.0.0
+
+> 7 January 2026
+
+This release introduced the RATS test feature and several reliability improvements.
+
+**Changes:**
+
+- **RATS test feature** (Feature/rats-test, PR #102): Added the RATS (Remote Automated Test Suite) test feature, providing a new data model for device-side automated test execution and result reporting.
+- **Passive monitor crash fix** (RDKB-61827, PR #103): Resolved a `CcspTandDSsp` process crash in the passive WAN connectivity monitor code path.
+- **br403noaddr initial fix** (TCXB8-3861, PR #100): First fix pass for SYS_INFO_br403noaddr event over-counting (completed in 2.0.1).
+- **Ethagent self-heal script** (PR #95): Added a new self-heal script (`ethagent_associated_dev.sh`) for Ethernet agent recovery. Runs at bootup on XB7, XB8, XB9, and XB10 models, logging to `/rdklogs/logs/EthAgentSelfHeal.log`.
+
+---
+
+## 1.4.1
+
+> 17 December 2025
+
+**Changes:**
+
+- **XLE speed test** (RDKB-62505, PR #84): Added speed test support for the XLE (WNXL11BWL) platform.
+
+---
+
+## 1.4.0
+
+> 4 December 2025
+
+**Changes:**
+
+- **XB9 upstream changes** (XB9-759, PR #90): Upstreamed XB9-specific Test and Diagnostic patches.
+- **Coverity fixes** (RDKB-62252, PR #71): Multiple static analysis issues resolved.
+- **CcspTandDSsp migration crash fix** (SHARMAN-3828, PR #85): Resolved a process crash during migration scenarios.
+- **NTP Telemetry Markers renamed** (RDKB-62206): T2 telemetry markers for NTP time-set events renamed for consistency.
+
+---
+
+## 1.3.1
+
+> 20 November 2025
+
+**Changes:**
+
+- **IPQ platform support** (RDKCOM-5466 / RDKBDEV-3298, PR #55): Added Qualcomm IPQ platform support to Test and Diagnostic.
+- **XB9 upstream changes** (XB9-668, PR #73): Additional XB9-specific upstreaming.
+- **rdkconfig_get password fix** (RDKB-62322): Fixed a call to `rdkconfig_get` that was failing to return the password value correctly.
+- **IPv6 traceroute data block size fix** (RDKB-62098): Corrected the data block size used in IPv6 traceroute diagnostics.
+
+---
+
+## 1.3.0
+
+> 6 November 2025
+
+**Changes:**
+
+- **LatencyLog.txt** (RDKB-62335, PR #72): Created a new dedicated log file `/rdklogs/logs/LatencyLog.txt` for latency measurements of priority MAC clients. Replaces the earlier combined logging approach.
+- **HCM integration** (RDKB-62007 / RDKB-62008, PR #69): HCM (Home Connectivity Monitor) integrated for Hub4 and Hub6 devices.
+- **HCM for VXB10 and SRXB10** (RDKB-59549, PR #50): Extended HCM support to VXB10 and SRXB10 platforms.
+- **WAN failover utility for Ethwan** (RDKB-61612, PR #54): Added a WAN failover utility for EthWAN mode, providing parity with the existing DOCSIS failover mechanism.
+- **Minimum latency fix** (RDKB-62193, PR #67): Fixed an issue where the minimum latency value was always reported as 0 for prioritized clients.
+
+---
+
+## 1.2.1
+
+> 23 October 2025
+
+**Changes:**
+
+- **RDK Logger integration** (RDKB-62160, PR #64): Added RDK Logger support using RDK Automation under `CcspTandDSsp`.
+- **meshAgent restart fix** (RDKB-61666, PR #57): Fixed an issue where `meshAgent` was being restarted by self-heal even when it was not in a stuck state.
+- **IDM continuous restart fix** (LTE-2670, PR #63): Resolved a problem where the IDM service was restarting continuously.
+- **Static IP client display fix** (RDKB-61707, PR #61): Fixed static IP client information not appearing in `ConsoleLog.txt`.
+- **Script migration from RPI to BPI** (RDKCOM-5443, PR #44): Migrated several scripts from Raspberry Pi (RPI) to Broadband Platform Infrastructure (BPI).
+- **Latency calculation improvements** (PR #52): Enhanced latency calculation accuracy for priority clients.
+
+---
+
+## 1.2.0
+
+> 9 October 2025
+
+**Changes:**
+
+- **XF10 model support** (XF10-17, PR #41): Added XF10 model support in TAD scripts.
+- CODEOWNERS updated; CLA and FOSSID CI actions deployed.
+
+---
+
+## 1.1.1
+
+> 25 September 2025
+
+**Changes:**
+
+- **RATS data model** (RDKB-61258, PR #40): Developed a data model to handle all RATS tests on-device.
+- **NSLookup diagnostics enhancement** (RDKCOM-5426 / RDKBDEV-3282, PR #35): Enhanced NSLookup diagnostics with default interface handling and more robust input validation.
+- **Script migration from RPI to BPI** (RDKDEV-1135, PR #36): Additional script migration work.
+
+---
+
+## 1.1.0
+
+> 5 September 2025
+
+**Changes:**
+
+- **T2 Markers for system time set** (RDKB-60124, PR #32): Added Telemetry 2.0 markers for system time set events.
+- **RFC sync self-heal** (LTE-2742, PR #29): Added self-heal handling for RFC sync failures. Removed the previous 480-second sleep and retry loop that was causing delays.
+
+---
+
+## 1.0.2
+
+> 29 August 2025
+
+**Changes:**
+
+- **WAN link reboot fix** (RDKB-61325, PR #27): Fixed multiple WAN link reboots observed on Videotron in firmware 8.1p8s2.
+- **CcspTandDSsp crash fix** (RDKB-60449, PR #18): Resolved a crash in `libc_realloc` on TXB7 devices during stability testing.
+- **Speed test / WAN connectivity self-heal** (XER10-1954, PR #14): Added self-heal for speed test and WAN connectivity failures on XER10.
+- **WAN link heal improvements** (RDKB-60891, PR #12; RDKB-60741, PR #10): Enhanced WAN link heal to prevent reboots from BCOMB-3035 and extended reboot handling to cover all reboot reasons.
+- **xNetDP memory reduction** (RDKB-59721, PR #8): Reduced memory usage of the xNetDP process.
+- **Passive monitor memory leak fix** (RDKB-60139, PR #6): Fixed a memory leak in the passive monitor feature toggle path.
+- **LKG target activation** (RDKB-60960, PR #13): Activate target when system time is set to Last Known Good.
+
+---
+
+## 1.0.1
+
+> 22 August 2025
+
+**Changes:**
+
+- **Source file format** (RDKCOM-5326 / RDKBDEV-3182, PR #21): Converted all source files from DOS to Unix line endings using `dos2unix`.
+- **FlowManager validation** (RDKB-59433, PR #17): Added FlowManager validation support.
+- **T2 Markers for NTP** (RDKB-60124, PR #15): Added Telemetry 2.0 markers for system time set events.
+
+---
+
+## 1.0.0
+
+> 22 July 2025
+
+Initial public release. Import of the stable2 source codebase establishing the baseline for all subsequent development.
+
+---
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Deployment" icon="server" href="/operations/deployment">
+    Build environment setup, configuration files, and startup procedures.
+  </Card>
+  <Card title="Troubleshooting" icon="wrench" href="/operations/troubleshooting">
+    Diagnostic commands and recovery procedures for common issues.
+  </Card>
+  <Card title="Self-heal module" icon="heart-pulse" href="/modules/self-heal">
+    Architecture of the self-healing engine referenced throughout this changelog.
+  </Card>
+  <Card title="Health monitoring" icon="gauge" href="/modules/health-monitoring">
+    Memory, CPU, and thermal monitoring features evolved across these releases.
+  </Card>
+</CardGroup>

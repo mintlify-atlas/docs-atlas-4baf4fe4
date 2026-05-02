@@ -1,0 +1,222 @@
+---
+title: "Getting Started: Build, Deploy, and Verify CcspTandDSsp"
+description: "Set up your build environment, compile CcspTandDSsp for your target platform, deploy the output, and verify the service is running."
+---
+
+This guide walks you through building the Test and Diagnostic component from source, deploying it to a target device, and confirming it is operational. The component binary is named `CcspTandDSsp` and runs as a background daemon on RDK-B broadband gateway devices.
+
+## Prerequisites
+
+Before building, confirm the following dependencies are available in your environment.
+
+### RDK-B components
+
+| Component | Purpose |
+|-----------|---------|
+| **CcspCommonLibrary** | Message bus framework — provides CCSP message bus APIs used throughout TandD |
+| **CcspCr** (Component Registry) | Component registration and health event subscription |
+| **CcspPsm** (Persistent Storage Manager) | Persistent storage for diagnostic results and configuration parameters |
+| **CcspPandM** (Provisioning & Management) | Configuration synchronization and factory reset coordination |
+
+### HAL dependencies
+
+| HAL layer | Required for |
+|-----------|-------------|
+| **Platform HAL v2.0+** | Memory status, CPU temperature, system uptime |
+| **Network HAL** | Interface statistics and configuration during diagnostics |
+| **Thermal HAL** | Temperature monitoring and fan control (required only if thermal monitoring is enabled) |
+
+### Systemd services
+
+The following services must be active before `CcspTandDSsp` starts:
+
+- `ccsp-msg-bus.service`
+- `ccsp-cr.service`
+- `ccsp-psm.service`
+
+<Warning>
+Starting TandD before the message bus and component registry are ready will cause the RBus initialization (`tadRbusInit()`) and message bus engagement (`ssp_TadMbi_MessageBusEngage()`) to fail, leaving the component inactive.
+</Warning>
+
+### Configuration files
+
+Ensure these files are present on the target system before starting the service:
+
+- `/etc/ccsp_msg.cfg` — message bus configuration
+- `/nvram/syscfg.db` — persistent system configuration (managed by CcspPsm)
+- `config/TestAndDiagnostic_arm.XML` — TR-181 data model definitions and parameter mappings
+
+## Build environment setup
+
+### Setting environment variables
+
+Before invoking the build, set the appropriate environment variables for your target. Source the environment script that matches your build target:
+
+```bash
+# PC build
+source cosa_setenv_pc.sh
+
+# CNS build
+source cosa_setenv_cns.sh
+
+# TPG build
+source cosa_setenv_tpg.sh
+
+# E4200 build
+source cosa_setenv_e4200.sh
+```
+
+If you do not source an environment script, the build system uses these default values:
+
+| Variable | Default value |
+|----------|--------------|
+| `COSA_TOOLCHAINS_DIR_TPG` | `/opt/cisco/CCSP/mips-linux-toolchain-1.2.0/bin` |
+| `COSA_TOOLCHAINS_DIR_CNS` | `/opt/cnstools/arm-2009q1/bin` |
+| `OEBASE` | (must be set manually if not using a script) |
+
+<Tip>
+For hybrid Android environments, you also need the `cisco-android-sdk-7425-g8` or `cisco-android-sdk-7425-ref7425` SDK and the `stbgcc-4.5.3-0.6` toolchain. Check the `CISCO_ANDROID_SDK_PATH`, `COSA_HYBRID_ANDROID_CROSS_TOOLCHAIN_PATH`, `TR135_INSTALL_PATH`, `CROSS_COMPILE`, `CROSS_GCC_4_5_3`, `BUILD_WITH_STATIC_LIB`, and `OEBASE` variables in `cosa_setenv_hybrid_android.sh` before building.
+</Tip>
+
+## Build commands
+
+Run `cosa_build` with the target and `resetup clean` to perform a clean build:
+
+```bash
+# PC build
+./cosa_build pc resetup clean
+
+# CNS build
+./cosa_build cns resetup clean
+
+# TPG build
+./cosa_build tpg resetup clean
+
+# E4200 build
+./cosa_build e4200 resetup clean
+
+# Hybrid Android build
+./cosa_build hybrid_android resetup clean
+```
+
+You can optionally append a build mode flag:
+
+```bash
+# Debug build (symbols, no optimization)
+./cosa_build hybrid_android resetup dbg
+
+# Production build (no debug symbols, optimized)
+./cosa_build hybrid_android resetup prod
+
+# Default (debug symbols + optimization: -D_DEBUG -O2)
+./cosa_build hybrid_android resetup
+```
+
+### Autoconf-based build
+
+For platforms using the standard autoconf build system, run:
+
+```bash
+./configure [options]
+make
+make install
+```
+
+See [Build flags](/configuration/build-flags) for the full list of `./configure` options and the feature flags they enable.
+
+## Configure options
+
+The `configure.ac` script exposes the following feature flags. All are disabled by default unless noted:
+
+| Configure option | Build flag | Default | Purpose |
+|-----------------|-----------|---------|---------|
+| `--enable-mta` | `ENABLE_MTA` | Enabled | Media Terminal Adapter (MTA) support for cable modem diagnostics |
+| `--enable-core_net_lib_feature_support` | `CORE_NET_LIB_FEATURE_SUPPORT` | Disabled | Advanced networking library support for enhanced diagnostics |
+| `--enable-rdk_scheduler` | `RDK_SCHEDULER_ENABLED` | Disabled | RDK Scheduler integration for task management |
+| `--enable-device_prioritization` | `DEVICE_PRIORITIZATION_ENABLED` | Disabled | Device prioritization and QoS management features |
+| `--enable-resourceoptimization` | `RESOURCE_OPTIMIZATION_ENABLED` | Disabled | Resource optimization algorithms and memory management |
+| `--enable-warehousediagnostics` | `WAREHOUSE_DIAGNOSTICS_ENABLED` | Disabled | Warehouse-specific diagnostic tests and validation procedures |
+| `--enable-unitTestDockerSupport` | `UNIT_TEST_DOCKER_SUPPORT` | Disabled | Docker-based unit testing framework integration |
+
+For a complete description of each flag and its effect on the built binary, see [Build flags](/configuration/build-flags).
+
+## Deployment
+
+After a successful build, the output directory is determined by your target:
+
+| Build target | Output directory |
+|-------------|-----------------|
+| PC | `cosa/build/pc/bbhm/cosa` |
+| CNS | `cosa/build/cns/bbhm/cosa` |
+| TPG | `cosa/build/tpg/bbhm/cosa` |
+| Hybrid Android | `cosa/build/hybrid_android/bbhm/cc` |
+| E4200 | `cosa/build/e4200/bbhm/cc` |
+
+<Steps>
+  <Step title="Copy the build output">
+    Copy the entire output directory to the appropriate location on the target device. The directory should contain the `CcspTandDSsp` binary, shared libraries, and the data model configuration file.
+
+    ```bash
+    cp -r cosa/build/pc/bbhm/cosa/ /path/to/target/cc/
+    ```
+  </Step>
+  <Step title="Set the library path">
+    Before running the component, set `LD_LIBRARY_PATH` to include the deployment directory and its `lib/` subdirectory:
+
+    ```bash
+    cd /path/to/target/cc
+    export LD_LIBRARY_PATH=$PWD:.:$PWD/lib:/usr/lib:$LD_LIBRARY_PATH
+    ```
+  </Step>
+  <Step title="Start the service">
+    On platforms using the provided startup script:
+
+    ```bash
+    ./cosa_start.sh &
+    ```
+
+    On platforms using systemd:
+
+    ```bash
+    systemctl start CcspTandDSsp
+    # or, depending on the platform package:
+    systemctl start test-and-diagnostic
+    ```
+  </Step>
+  <Step title="Verify the service is running">
+    Check that the process is active:
+
+    ```bash
+    systemctl status CcspTandDSsp
+    # or
+    ps aux | grep CcspTandDSsp
+    ```
+
+    The process should be running as a daemon in the background.
+  </Step>
+  <Step title="Verify with the bus client tool">
+    From the deployment directory, query the component over the CCSP message bus to confirm it has registered successfully and its data model is accessible:
+
+    ```bash
+    ./ccsp_bus_client_tool simu getv Device.IP.Diagnostics.
+    ```
+
+    A successful response lists the TR-181 parameters registered by TandD under `Device.IP.Diagnostics.`. If the component is not registered, no parameters will be returned and the message bus tool will report a timeout or empty result.
+  </Step>
+</Steps>
+
+<Note>
+When running in daemon mode (the default), `CcspTandDSsp` redirects stdin, stdout, and stderr to `/dev/null`. Use the RDK logger or check syslog for diagnostic output. In debug builds (`-D_DEBUG`), output goes to the console. Run with the `-c` flag to keep the process in the foreground for interactive debugging.
+</Note>
+
+## Startup order
+
+TandD registers with the CCSP Component Registry during initialization. The correct startup order is:
+
+1. Message bus (`ccsp-msg-bus.service`)
+2. Component Registry (`ccsp-cr.service`)
+3. Persistent Storage Manager (`ccsp-psm.service`)
+4. **Test and Diagnostic** (`CcspTandDSsp` / `test-and-diagnostic.service`)
+5. User-facing services (WiFi, WAN components)
+
+Refer to [Deployment](/operations/deployment) for systemd unit file configuration and startup ordering details.

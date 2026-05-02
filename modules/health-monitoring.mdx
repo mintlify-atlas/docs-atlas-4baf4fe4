@@ -1,0 +1,261 @@
+---
+title: "Health Monitoring: System Resources and Process Tracking"
+description: "How RDK-B TandD tracks CPU load, memory usage, and process health using resource_monitor.sh and task_health_monitor.sh, with RBus threshold-breach events."
+---
+
+The **Health Monitoring** subsystem provides continuous visibility into the operational health of the gateway. It tracks CPU load trends, memory utilisation, process liveness, and fan status, publishing threshold breach events via RBus so that other components — telemetry, WAN Manager, and self-heal — can react without polling. It also manages the log rotation schedule and triggers the Image Health Checker after firmware upgrades.
+
+<CardGroup cols={2}>
+  <Card title="Resource monitor" icon="cpu">
+    Samples CPU and memory at configurable intervals. Enters a 5-minute sustained-load window before escalating to `rebootNeeded`.
+  </Card>
+  <Card title="Process tracking" icon="layers">
+    `task_health_monitor.sh` verifies critical processes are alive and responsive, restarting or rebooting as needed.
+  </Card>
+  <Card title="Log management" icon="file-text">
+    Periodic log scripts (`log_hourly.sh`, `log_sixhourly.sh`, `log_twice_day.sh`) collect and rotate diagnostic logs on schedule.
+  </Card>
+  <Card title="Image health checker" icon="shield">
+    `Bootup_HealthCheck` triggers `ImageHealthChecker bootup-check` after a `Software_upgrade` reboot when `IHC_Mode` is set to `Monitor`.
+  </Card>
+</CardGroup>
+
+## System health overview
+
+Health monitoring operates across two cooperating scripts and the C-level data model:
+
+```
+resource_monitor.sh
+    ├── Selfheal_res_monitor()
+    │       ├── Memory check (free utility → AvgMemThreshold)
+    │       ├── CPU check (/proc/stat → AvgCpuThreshold, 5-min window)
+    │       ├── Fan check (check_fan.sh on supported platforms)
+    │       └── Periodic memory table dump (every 4th run)
+    ├── Bootup_HealthCheck()   → ImageHealthChecker
+    └── task_health_monitor.sh (called from resource_monitor.sh)
+            ├── Process health checks (CR, PSM, PAM, dnsmasq, dibbler, t2, ...)
+            ├── Interface health checks (brlan0, brlan1, erouter0)
+            └── Platform-specific checks (ATOM ping, SNMP agent, meshAgent)
+```
+
+## Resource monitor
+
+`resource_monitor.sh` is the primary resource collection script, located at `scripts/resource_monitor.sh`. It supports both cron and daemon execution modes, controlled by `SELFHEAL_EXECUTION_MODE`.
+
+### Execution modes
+
+| Mode | Behaviour |
+|------|-----------|
+| `CRON` | Exits after each run. Cron re-invokes at each tick. Uses `acquire_lock` to prevent overlap. |
+| Daemon | Loops indefinitely, sleeping for `resource_monitor_interval * 60` seconds between iterations. |
+
+In both modes, runs are skipped if the system uptime is below 900 seconds to avoid post-boot false positives.
+
+### Memory monitoring
+
+The script uses the `free` utility to measure used memory as a percentage of total system memory:
+
+```bash
+totalMemSys=$(free | awk 'FNR == 2 {print $2}')
+usedMemSys=$(free  | awk 'FNR == 2 {print $3}')
+AvgMemUsed=$(( (usedMemSys * 100) / totalMemSys ))
+
+MEM_THRESHOLD=$(syscfg get avg_memory_threshold)
+if [ "$AvgMemUsed" -ge "$MEM_THRESHOLD" ]; then
+    echo_t "RDKB_SELFHEAL : AvgMemUsed in % is $AvgMemUsed"
+    rebootNeeded RM MEM MEM_THRESHOLD 1
+fi
+```
+
+If usage meets the threshold, a `rebootNeeded` call is made immediately — memory exhaustion is treated as a hard failure without a sustained-window grace period.
+
+### CPU monitoring
+
+CPU load is calculated from `/proc/stat` by sampling twice across a 30-second interval (`DELAY=30`):
+
+```bash
+active=$(( user_diff + system_diff + iowait_diff + irq_diff + softirq_diff + steal_diff ))
+total=$(( active + idle_diff ))
+Curr_CPULoad=$(( active * 100 / total ))
+```
+
+If `Curr_CPULoad` exceeds `avg_cpu_threshold`, the monitor enters a **5-minute window** (10 × 30-second samples) and calculates a sustained average `Curr_CPULoad_Avg`. Telemetry and log actions during this window:
+
+1. `touch /tmp/CPUUsageReachedMAXThreshold` — records the first threshold breach.
+2. Logs the top-3 CPU-consuming processes via `top -bn1`.
+3. Sends `TopCPU_split` and `SYS_ERROR_5min_avg_cpu_100` telemetry notifications.
+4. On XB3 devices with `downstream_manager` consuming ≥25% CPU, calls `rebootNeeded RM DS_MANAGER_HIGH_CPU`.
+
+```bash
+Curr_CPULoad_Avg=$(( Curr_CPULoad / 10 ))
+echo_t "RDKB_SELFHEAL : Avg CPU usage after 5 minutes is $Curr_CPULoad_Avg"
+```
+
+### Kernel memory (Slab) reporting
+
+Every iteration reads `Slab:` from `/proc/meminfo` and reports it via telemetry:
+
+```bash
+while read name value; do
+    if [ "$name" = "Slab:" ]; then
+        echo_t "RDKB_SELFHEAL : $name $value"
+        t2ValNotify "Slab_split" "$value"
+        break
+    fi
+done < /proc/meminfo
+```
+
+If `/usr/bin/slabtop` is available, the top three slab entries are also reported as `SlabUsage_split`.
+
+### Periodic memory table dump
+
+Every 4th call to `Selfheal_res_monitor` (tracked by `COUNT`), a full memory dump is written to the self-heal log file:
+
+```bash
+if [ "$COUNT" -eq 4 ]; then
+    echo_t "$(busybox top -mbn1 | sort -k4 -r)"
+    echo_t "$(cat /proc/meminfo)"
+    t2ValNotify "cachedMem_split" "$(awk '/^Cached:/ {print $2,$3}' /proc/meminfo)"
+    COUNT=0
+fi
+```
+
+## Health monitoring thresholds (TR-181 / C data model)
+
+Thresholds are stored in `COSA_DML_RESOUCE_MONITOR` and exposed under `Device.SelfHeal.ResourceMonitor.*`:
+
+```c
+typedef struct _COSA_DML_RESOUCE_MONITOR {
+    ULONG MonIntervalTime;   /* minutes between resource monitor runs */
+    ULONG AvgCpuThreshold;  /* CPU % threshold that starts 5-min window */
+    ULONG AvgMemThreshold;  /* Memory % threshold that triggers reboot */
+} COSA_DML_RESOUCE_MONITOR, *PCOSA_DML_RESOUCE_MONITOR;
+```
+
+The corresponding syscfg keys:
+
+| TR-181 parameter | Syscfg key | Description |
+|-----------------|-----------|-------------|
+| `MonIntervalTime` | `resource_monitor_interval` | Minutes between monitoring cycles |
+| `AvgCpuThreshold` | `avg_cpu_threshold` | CPU % that begins escalation window |
+| `AvgMemThreshold` | `avg_memory_threshold` | Memory % that triggers `rebootNeeded` |
+
+## Process tracking with task_health_monitor.sh
+
+`task_health_monitor.sh` is sourced from `resource_monitor.sh` during non-battery operation and on each normal maintenance window. It applies platform-specific checks based on `SELFHEAL_TYPE` (`BASE`, `TCCBR`, or `SYSTEMD`).
+
+### Critical process checks
+
+<AccordionGroup>
+  <Accordion title="CcspCr (Component Registry)">
+    Queries `com.cisco.spvtg.ccsp.CR.Name` and `Device.X_CISCO_COM_DeviceControl.DeviceMode` via dmcli. Distinguishes between crash (`Can't find destination compo`) and hang (`CCSP_ERR_TIMEOUT=191`). Both conditions trigger `rebootNeeded RM CR CR_crash/CR_hang 1` after a second confirmation query. On multi-core XB3, verifies ATOM reachability via SSH before deciding to reboot.
+  </Accordion>
+  <Accordion title="PsmSsp (Persistent Storage Manager)">
+    Checks `busybox pidof PsmSsp`. If absent, calls `resetNeeded psm PsmSsp` on BASE/TCCBR or `systemctl restart PsmSsp.service` on SYSTEMD. Hang detection queries `com.cisco.spvtg.ccsp.psm.Name` and `com.cisco.spvtg.ccsp.psm.Health`; timeout on both triggers `kill -9` followed by restart.
+  </Accordion>
+  <Accordion title="CcspPandMSsp (PAM)">
+    Verifies `busybox pidof CcspPandMSsp`. Absence removes `/tmp/pam_initialized` and calls `resetNeeded pam CcspPandMSsp`. On SYSTEMD platforms, a dmcli timeout on the PAM bridge mode parameter triggers `systemctl restart CcspPandMSsp.service`.
+  </Accordion>
+  <Accordion title="dnsmasq">
+    Checks the process PID. If absent, fires `sysevent set dhcp_server-restart`. Zombie detection (`self_heal_dnsmasq_zombie`) checks `/proc/<pid>/status` for `State: Z` before issuing a forced restart. Also verifies that `brlan0` and `brlan1` appear in `/var/dnsmasq.conf`.
+  </Accordion>
+  <Accordion title="telemetry2_0 (self_heal_t2)">
+    Checks memory consumption (floor limit 30,000 KB via `busybox top`), log staleness (last update within 18 minutes), and rbus communication health using `telemetry2_0_client TEST_RT_CONNECTION`. Any failure kills telemetry2_0 and restarts it via `/lib/rdk/dcm.service`.
+  </Accordion>
+  <Accordion title="meshAgent">
+    `self_heal_meshAgent` checks that meshAgent CPU usage is below 20%. `self_heal_meshAgent_hung` queries a dmcli parameter with a 5-second background timeout; if the query process is still running after 5 seconds, meshAgent is considered hung and restarted via `systemctl restart meshAgent`.
+  </Accordion>
+</AccordionGroup>
+
+### Platform-specific checks
+
+| Platform | Additional checks |
+|----------|------------------|
+| XB3 (BASE) | ATOM peer reachability via `ping_peer`; SNMPv3 master and sub-agent PIDs; logbackup process |
+| SYSTEMD (XB6, XF3, etc.) | MoCA interface membership in `brlan0`/`brlan10`; erouter0 existence for Technicolor/Sercomm |
+| WNXL11BWL (XLE) | LTE connectivity state via `sysevent get LTE_DOWN`; resolv.conf validity; DNS route correction |
+
+## Fan health check
+
+On platforms where `THERMALCTRL_ENABLE=true` (including `WNXL11BWL` and `SE501`), `resource_monitor.sh` calls `/usr/bin/ccsp/tad/check_fan.sh` to verify that fans are spinning and not rotor-locked. Fan failures are reported as telemetry events.
+
+## Image health checker integration
+
+`Bootup_HealthCheck()` in `resource_monitor.sh` runs once per boot session (controlled by `/tmp/.boot_healthcheck_done`):
+
+```bash
+Bootup_HealthCheck() {
+    if [ "$Last_reboot_reason" = "Software_upgrade" ]; then
+        IHC_Enable="$(syscfg get IHC_Mode)"
+        if [ "$IHC_Enable" = "Monitor" ]; then
+            /usr/bin/ImageHealthChecker bootup-check &
+        fi
+    fi
+}
+```
+
+This ensures the Image Health Checker validates the newly installed firmware image integrity after every OTA upgrade.
+
+## Log management
+
+The component installs several timed logging scripts that collect system snapshots and rotate log files:
+
+| Script | Schedule | Purpose |
+|--------|----------|---------|
+| `log_hourly.sh` | Hourly | Per-hour snapshot of key system counters and interface statistics |
+| `log_mem_cpu_info.sh` | Periodic | Detailed memory and CPU usage collection for trend analysis |
+| `log_sixhourly.sh` | Every 6 hours | Extended log collection including process tables and routing state |
+| `log_twice_day.sh` | Twice daily | Full diagnostic log bundle for proactive upload |
+
+<Tip>
+Log upload to the operations server is triggered by setting `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.Logging.xOpsDMUploadLogsNow` to `true` via RBus, which fires the `DeviceHealthEvent`.
+</Tip>
+
+## ATOM load monitoring (XB3)
+
+On XB3 dual-core platforms, `resource_monitor.sh` reads the ATOM-side load average via `rpcclient`:
+
+```bash
+Curr_AtomLoad_Avg=$(rpcclient $ATOM_ARPING_IP "cat /proc/loadavg" | sed '4q;d')
+Load_Avg1=$(echo $Curr_AtomLoad_Avg  | awk '{print $1}')
+Load_Avg10=$(echo $Curr_AtomLoad_Avg | awk '{print $2}')
+Load_Avg15=$(echo $Curr_AtomLoad_Avg | awk '{print $3}')
+AtomHighLoadCountThreshold=$((3600 / RESOURCE_MONITOR_INTERVAL))
+```
+
+If all three load averages exceed 5.0, `AtomHighLoadCount` is incremented. When the count reaches `AtomHighLoadCountThreshold` (sustained high load for one hour), `rebootNeeded RM ATOM_HIGH_LOADAVG` is called.
+
+## Duplicate cron detection
+
+`self_heal_dual_cron()` in `task_health_monitor.sh` compares the total and unique line counts of the crontab file. Duplicate entries are removed atomically:
+
+```bash
+crontab_count=$(crontab -l -c $CRONTAB_DIR | wc -l)
+crontab_count_unique=$(crontab -l -c $CRONTAB_DIR | awk '!visited[$0]++' | wc -l)
+if [[ $crontab_count -ne $crontab_count_unique ]]; then
+    echo_t "[RDKB_SELFHEAL] : Duplicate crontab detected. Removing Duplicates."
+    crontab -l -c $CRONTAB_DIR | awk '!visited[$0]++' > $CRON_FILE_BK
+    crontab $CRON_FILE_BK -c $CRONTAB_DIR
+fi
+```
+
+<Warning>
+On battery-powered devices (`batteryMode=1`), resource monitor loops skip `task_health_monitor.sh` entirely to reduce power consumption. Process health checks resume when battery mode is no longer active.
+</Warning>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Self-heal engine" href="/modules/self-heal">
+    Connectivity tests and corrective action logic that share resource thresholds.
+  </Card>
+  <Card title="Thermal control" href="/modules/thermal-control">
+    Temperature monitoring and fan management that complements CPU load tracking.
+  </Card>
+  <Card title="TR-181 parameters" href="/configuration/tr181-parameters">
+    SelfHeal.ResourceMonitor parameter reference.
+  </Card>
+  <Card title="Operations troubleshooting" href="/operations/troubleshooting">
+    Reading resource monitor logs and diagnosing sustained CPU/memory events.
+  </Card>
+</CardGroup>

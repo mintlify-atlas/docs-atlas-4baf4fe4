@@ -1,0 +1,387 @@
+---
+title: "Troubleshooting RDK-B Test and Diagnostic Problems"
+description: "Diagnostic commands, log locations, and recovery steps for common CcspTandDSsp failures: self-heal scripts, WAN checks, memory fragmentation, and more."
+---
+
+When the Test and Diagnostic component misbehaves, the first step is to gather information through diagnostic commands, then match symptoms against the known failure modes documented here. Every recovery procedure listed on this page is grounded in the actual scripts and code in the repository.
+
+## Diagnostic commands
+
+### Check service status
+
+On platforms using systemd, confirm the unit is active and look for exit codes or crash indicators:
+
+```bash
+systemctl status CcspTandDSsp.service
+# or on platforms with an alternate unit name:
+systemctl status test-and-diagnostic.service
+```
+
+Review the journal for startup errors:
+
+```bash
+journalctl -u CcspTandDSsp.service --no-pager -n 100
+```
+
+### Query TR-181 parameters with ccsp_bus_client_tool
+
+Set up the library path before calling the tool directly from the build output directory:
+
+```bash
+export LD_LIBRARY_PATH=$PWD:.:$PWD/lib:/usr/lib:$LD_LIBRARY_PATH
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/run/dbus/system_bus_socket
+```
+
+Query the entire `Device.` tree to confirm TandD is registered:
+
+```bash
+./ccsp_bus_client_tool simu getv Device.
+```
+
+Query specific namespaces managed by TandD:
+
+```bash
+# Self-heal configuration
+./ccsp_bus_client_tool simu getv Device.SelfHeal.
+
+# WAN connectivity check status
+./ccsp_bus_client_tool simu getv Device.SelfHeal.ConnectivityTest.
+
+# Active ping diagnostic results
+./ccsp_bus_client_tool simu getv Device.IP.Diagnostics.IPPing.
+```
+
+An empty response or a `CCSP_ERR_TIMEOUT` (error code 191) or `CCSP_ERR_NOT_EXIST` (error code 192) indicates the component is not registered. Check the message bus and CcspCr logs.
+
+### Log file locations
+
+| Log file | Content |
+|----------|---------|
+| `$SELFHEALFILE` | Primary self-heal log; all `selfheal_bootup.sh`, `corrective_action.sh`, `check_gw_health.sh`, and `resource_monitor.sh` output. The path is set by sourcing `/etc/utopia/service.d/log_env_var.sh`. |
+| `/rdklogs/logs/systemd_processRestart.log` | Records process restart events triggered by self-heal scripts |
+| `$SELFHEALFILE_BOOTUP` | Bootup-specific self-heal log written when `backupenable=true` |
+| `/rdklogs/logs/EthAgentSelfHeal.log` | Ethagent self-heal script output (XB7, XB8, XB9, XB10 models) |
+| `/rdklogs/logs/LatencyLog.txt` | Per-device latency measurements for prioritized clients |
+| `/nvram/tadssp_backtrace` | Stack backtrace written on fatal signal (SIGSEGV, SIGBUS, etc.) |
+
+When investigating a self-heal event, the most useful starting point is `$SELFHEALFILE`. Search for `RDKB_PROCESS_CRASHED`, `RDKB_REBOOT`, or `RDKB_SELFHEAL` markers.
+
+---
+
+## Common issues
+
+<AccordionGroup>
+  <Accordion title="Service fails to start: message bus not ready">
+    **Symptom:** `CcspTandDSsp` exits immediately or logs `CCSP_Message_Bus_Init failed`.
+
+    **Cause:** The component calls `ssp_TadMbi_MessageBusEngage()` early in `cmd_dispatch('e')`. If `ccsp-msg-bus.service` or `ccsp-cr.service` are not yet active, this call fails and the component cannot register its TR-181 parameters.
+
+    **Resolution:**
+    1. Verify the prerequisite services are active:
+       ```bash
+       systemctl status ccsp-msg-bus.service ccsp-cr.service ccsp-psm.service
+       ```
+    2. If any are failed, restart them in order:
+       ```bash
+       systemctl start ccsp-msg-bus.service
+       systemctl start ccsp-cr.service
+       systemctl start ccsp-psm.service
+       systemctl start CcspTandDSsp.service
+       ```
+    3. For LTE/XLE platforms, `CCSP_Message_Bus_Init failed for XLE selfheal` was a known issue addressed in release 2.3.0 (JIRA: LTE-2902). Ensure you are running 2.3.0 or later on those platforms.
+  </Accordion>
+
+  <Accordion title="Self-heal scripts not running: cron vs. daemon mode confusion">
+    **Symptom:** `selfheal_bootup.sh`, `self_heal_connectivity_test.sh`, or `resource_monitor.sh` never execute, or multiple copies run simultaneously.
+
+    **Cause:** Starting with release 2.2.1 (RDKB-63415), self-heal scripts can run in two modes controlled by `SELFHEAL_EXECUTION_MODE` in `/usr/ccsp/tad/boot_mode.sh`:
+
+    - **Daemon mode** (default for older platforms): scripts are launched as background processes by `CcspTandDSsp` and run continuously.
+    - **Cron mode** (`SELFHEAL_EXECUTION_MODE=CRON`): scripts are scheduled via cron and must not also be started as daemons.
+
+    Running both simultaneously causes the "many SelfHeal processes" problem fixed in RDKB-64036.
+
+    **Resolution:**
+    1. Check the current execution mode:
+       ```bash
+       source /usr/ccsp/tad/boot_mode.sh
+       echo $SELFHEAL_EXECUTION_MODE
+       ```
+    2. In `corrective_action.sh`, the `resetNeeded()` function checks this variable before restarting scripts:
+       ```sh
+       if [ "$SELFHEAL_EXECUTION_MODE" != "CRON" ]; then
+           SelfHealScript_PID=$(busybox pidof self_heal_connectivity_test.sh)
+           if [ "$SelfHealScript_PID" != "" ]; then
+               kill -9 "$SelfHealScript_PID"
+           fi
+       fi
+       ```
+    3. Ensure only one mode is active. Do not add cron entries for self-heal scripts on platforms where daemon mode is in use.
+  </Accordion>
+
+  <Accordion title="Self-heal scripts triggered before 15 minutes of uptime">
+    **Symptom:** Self-heal actions (reboots, process restarts) occur very early after boot, before the system has had time to stabilize.
+
+    **Cause:** `selfheal_bootup.sh` exits immediately if uptime is below 600 seconds:
+
+    ```sh
+    UPTIME=$(cut -d. -f1 /proc/uptime)
+    if [ "$UPTIME" -lt 600 ]
+    then
+        exit 0
+    fi
+    ```
+
+    Similarly, `syscfg_recover.sh` skips execution if uptime is less than 900 seconds (15 minutes). However, in earlier releases the logging did not record the uptime value at the time of premature triggering, making it difficult to diagnose.
+
+    **Resolution:** Release 2.4.0 (RDKB-64373) adds explicit logging of the uptime value and the triggering reason when scripts fire before the 15-minute threshold. After upgrading, look for the log line:
+
+    ```
+    RDKB_SELFHEAL : Uptime is lessthan 15 mins, so exiting the run at <seconds>
+    ```
+
+    If scripts are still triggering early after the fix, investigate whether an external caller (cron job or systemd timer) is invoking them with an incorrect uptime guard.
+  </Accordion>
+
+  <Accordion title="WAN connectivity check failures: ping server configuration">
+    **Symptom:** `check_gw_health.sh` reports connectivity failures or triggers `wan_link_heal` reboots despite the WAN being available.
+
+    **Cause:** `CheckandSetConnectivityStatus()` in `check_gw_health.sh` resolves the WebPA URL (`Device.X_RDKCENTRAL-COM_Webpa.DNSText.URL`), Xconf URL (`Device.DeviceInfo.X_RDKCENTRAL-COM_Syndication.XconfURL`), and NTP URL (`Device.Time.NTPServer1`) via DNS. If all three DNS lookups fail, `connectivity_status_bit` is set to 0 and a reboot may be triggered.
+
+    **Diagnostics:**
+    ```bash
+    # Check what URLs are configured
+    dmcli eRT retv Device.X_RDKCENTRAL-COM_Webpa.DNSText.URL
+    dmcli eRT retv Device.DeviceInfo.X_RDKCENTRAL-COM_Syndication.XconfURL
+    dmcli eRT retv Device.Time.NTPServer1
+
+    # Check DNS servers in use
+    sysevent get ipv4_dns_0
+    sysevent get ipv6_dns_0
+    cat /etc/resolv.conf
+    ```
+
+    **Resolution:**
+    - If any URL is empty, the script logs a warning but skips that check. Ensure at least one URL is populated.
+    - If DNS servers are empty in sysevent, `check_gw_health.sh` falls back to entries in `/etc/resolv.conf`. Confirm that `/etc/resolv.conf` contains valid nameserver entries.
+    - The script uses a bitmask (`CMStatus_mask`, `CMIPStatus_mask`, `WANIPStatus_mask`, `ConnectivityStatus_mask`) to evaluate gateway health. Review `$SELFHEALFILE` for lines showing `bitmask` values to understand which checks are failing.
+  </Accordion>
+
+  <Accordion title="Memory issues: high fragmentation and CpuMemFrag monitoring">
+    **Symptom:** System becomes sluggish, processes fail to allocate memory, or `check_memory_health.sh` logs compaction events.
+
+    **Cause:** `check_memory_health.sh` monitors two conditions:
+
+    1. **Minimum free memory** (`check_min_mem`): reads `MinMemoryThreshold_Value` from syscfg. If free memory in MB falls at or below this threshold and diagnostic mode is not active, it drops page caches:
+       ```sh
+       sync
+       echo 1 > /proc/sys/vm/drop_caches
+       ```
+
+    2. **Memory fragmentation** (`check_frag_mem`): reads `CpuMemFrag_Host_Percentage` from syscfg and compares it against `MemFragThreshold_Value` (default: 50%). If fragmentation exceeds the threshold, it runs both cache drop and memory compaction:
+       ```sh
+       sync
+       echo 1 > /proc/sys/vm/drop_caches
+       echo 1 > /proc/sys/vm/compact_memory
+       ```
+
+    **Diagnostics:**
+    ```bash
+    # Check current threshold values
+    syscfg get MinMemoryThreshold_Value
+    syscfg get MemFragThreshold_Value
+    syscfg get CpuMemFrag_Host_Percentage
+
+    # Inspect buddy allocator state (called internally by check_memory_health.sh)
+    cat /proc/buddyinfo
+
+    # Check current free memory
+    free -m
+    ```
+
+    **Resolution:**
+    - To tune the fragmentation threshold: `syscfg set MemFragThreshold_Value <percent> && syscfg commit`
+    - Release 2.3.0 (TCXB8-4000) added memory compaction triggered at bootup to reduce early fragmentation. Ensure you are on 2.3.0 or later for improved post-boot memory behavior.
+    - If `DiagnosticMode` is set to `true` in syscfg, cache drops are suppressed. Disable it once diagnostics are complete: `syscfg set Selfheal_DiagnosticMode false && syscfg commit`
+  </Accordion>
+
+  <Accordion title="check_memory_health.sh error after factory reset">
+    **Symptom:** After a factory reset, `check_memory_health.sh` exits with an error or produces unexpected output. This was tracked as RDKB-64241.
+
+    **Cause:** After a factory reset, syscfg entries including `MinMemoryThreshold_Value` and `CpuMemFrag_Host_Percentage` may not yet be populated. The script attempts arithmetic comparisons on empty strings, causing shell errors.
+
+    **Resolution:** This was fixed in release 2.3.0. On affected earlier releases, the workaround is to ensure these syscfg keys are populated with valid default values after a factory reset completes:
+
+    ```bash
+    # Verify the values are set after factory reset
+    syscfg get MinMemoryThreshold_Value   # should be a non-empty integer
+    syscfg get MemFragThreshold_Value     # should be a non-empty integer (default: 50)
+
+    # If empty, set defaults manually
+    syscfg set MinMemoryThreshold_Value 0
+    syscfg set MemFragThreshold_Value 50
+    syscfg commit
+    ```
+  </Accordion>
+
+  <Accordion title="EPON disconnection triggers device reboot">
+    **Symptom:** On EPON-connected devices, a physical disconnection causes an unexpected device reboot.
+
+    **Cause:** This was tracked as XF10-586 and fixed in release 2.4.0. The self-heal logic was incorrectly triggering a reboot on EPON link-down events that should have been treated as transient.
+
+    **Diagnostics:** In the self-heal log, look for entries with `WAN_TYPE=EPON` around the time of the reboot:
+    ```bash
+    grep -i "EPON\|WAN_TYPE\|reboot" $SELFHEALFILE
+    ```
+
+    **Resolution:** Upgrade to release 2.4.0 or later. The fix gates the reboot-triggering path behind a `WAN_TYPE != EPON` check consistent with other platform-specific guards already present in `selfheal_bootup.sh`.
+  </Accordion>
+
+  <Accordion title="br403noaddr events causing SYS_INFO_br403noaddr increases">
+    **Symptom:** Telemetry shows increasing `SYS_INFO_br403noaddr` counts, potentially triggering unnecessary reboots.
+
+    **Cause:** This was tracked as TCXB8-3861 and fixed in releases 2.0.0 and 2.0.1. The self-heal logic was counting `br403noaddr` events too aggressively.
+
+    **Resolution:** Upgrade to 2.0.1 or later. If you are already on an affected version, check whether the `br403noaddr` interface is expected on your platform and whether the threshold for reboot triggering (`max_reboot_count` in syscfg) needs adjustment.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Recovery procedures
+
+### syscfg_recover.sh — database recovery
+
+Use `syscfg_recover.sh` when syscfg queries are failing consistently (non-zero exit from `syscfg get`). The script is located at `/usr/ccsp/tad/syscfg_recover.sh`.
+
+The script performs the following:
+1. Exits early if uptime is less than 900 seconds (15 minutes) to avoid race conditions during boot
+2. Tests `syscfg get redirection_flag` — exits cleanly if it succeeds (no corruption)
+3. Tests `syscfg get selfheal_enable` — if this also fails, treats syscfg as corrupt
+4. Removes the shared memory ID file at `/tmp/syscfg.shmid`
+5. Recreates the database from the temporary copy at `/tmp/syscfg.db` using `syscfg_create -f /tmp/syscfg.db`
+6. After recovery, restarts `self_heal_connectivity_test.sh` and `resource_monitor.sh` if they are not already running (in daemon mode only)
+
+```bash
+# Run manually (requires uptime > 15 minutes)
+/usr/ccsp/tad/syscfg_recover.sh
+```
+
+<Warning>
+This script recreates the syscfg database from `/tmp/syscfg.db`. If that file is also absent or corrupt, the recreation will fail and manual restoration from `/nvram/syscfg.db` will be required.
+</Warning>
+
+### corrective_action.sh — process restart and reboot logic
+
+`corrective_action.sh` is sourced by self-heal scripts (including `check_gw_health.sh`). It is not normally called directly, but understanding its behavior is useful when diagnosing unexpected reboots or process restarts.
+
+Key functions:
+
+- **`resetNeeded(folderName, ProcessName, resetType)`**: Restarts a named CCSP process. Enforces `MAX_RESET_COUNT` from syscfg and skips action if `Selfheal_DiagnosticMode=true`. For `CcspTandDSsp` specifically, it kills any running self-heal scripts before restarting the binary (in daemon mode).
+- **`rebootNeeded(reason, type, rebootReason, rebootCounter)`**: Triggers a device reboot after checking `MAX_REBOOT_COUNT`, waiting for active voice calls to complete, and logging the reason to syscfg via `setRebootreason()`.
+- **`storeInformation()`**: Before any corrective action, captures memory stats (`free`), CPU load (`/proc/stat`), top 5 tasks, WiFi association list, and MoCA statistics into the self-heal log.
+- **`checkMaintenanceWindow()`**: Reads `FirmwareUpgradeStartTime` / `FirmwareUpgradeEndTime` from TR-181. Corrective reboots are deferred to the maintenance window if one is configured.
+
+To inspect the reboot counter and last reason:
+```bash
+syscfg get X_RDKCENTRAL-COM_LastRebootReason
+syscfg get X_RDKCENTRAL-COM_LastRebootCounter
+syscfg get todays_reboot_count
+syscfg get max_reboot_count
+```
+
+### check_gw_health.sh — gateway health checks
+
+`check_gw_health.sh` is the primary script for WAN-level health assessment and runs in `bootup-check` mode after boot. It evaluates four status bits via a bitmask:
+
+| Bit | Flag | Check |
+|-----|------|-------|
+| 0 | `CMStatus_mask` | `Device.X_CISCO_COM_CableModem.CMStatus == OPERATIONAL` |
+| 1 | `CMIPStatus_mask` | CM has a valid IPv4 or IPv6 address |
+| 2 | `WANIPStatus_mask` | WAN interface has a valid IP matching the router mode (IPv4-only, IPv6-only, or dual-stack) |
+| 3 | `ConnectivityStatus_mask` | DNS resolution succeeds for at least one of WebPA, Xconf, or NTP URLs |
+
+If the WAN IP or connectivity checks fail after the CM is operational and a 10-minute stabilization delay, the script calls `rebootNeeded` with reason `wan_link_heal`.
+
+```bash
+# Invoke manually for diagnostics (does not trigger reboot in dry-run)
+/usr/ccsp/tad/check_gw_health.sh bootup-check
+```
+
+To check what the last gateway health run recorded:
+```bash
+grep "RDKB_SELFHEAL_BOOTUP\|wan_link_heal\|IsNeedtoRebootDevice" $SELFHEALFILE | tail -50
+```
+
+### Resetting self-heal counters
+
+The daily reboot and reset counters are tracked in syscfg. After extended stability testing or if you need to clear accumulated counts:
+
+```bash
+# Run the reset script directly
+/usr/ccsp/tad/selfheal_reset_counts.sh
+
+# Or manually clear individual counters
+syscfg set todays_reboot_count 0
+syscfg set todays_reset_count 0
+syscfg set lastActiontakentime 0
+syscfg commit
+```
+
+`corrective_action.sh` calls `selfheal_reset_counts.sh` automatically when `lastActiontakentime` is more than 24 hours in the past.
+
+---
+
+## Logging
+
+### Resource monitor logs
+
+`resource_monitor.sh` writes continuously to `$SELFHEALFILE`. Key markers to search for:
+
+```bash
+# Memory threshold events
+grep "RDKB_MEM_HEALTH\|Drop_cache\|compact_memory" $SELFHEALFILE
+
+# Process crash detections
+grep "RDKB_PROCESS_CRASHED" $SELFHEALFILE
+
+# Self-heal reboot decisions
+grep "RDKB_REBOOT\|rebootNeeded" $SELFHEALFILE
+
+# CPU load at time of corrective action
+grep "Current CPU load" $SELFHEALFILE
+```
+
+### LatencyLog.txt
+
+`/rdklogs/logs/LatencyLog.txt` records per-device latency measurements for prioritized clients. Created in release 1.3.0 (RDKB-62335) to replace an earlier logging format. The latency measurement subsystem is initialized at startup via `LatencyMeasurementInit()` in `ssp_main.c`. If the file is absent, verify that the latency measurement subsystem started without errors in the journal.
+
+### Self-heal action logs
+
+Every process restart and reboot triggered by self-heal scripts is logged with a structured format:
+
+```
+RDKB_SELFHEAL : <128>CABLEMODEM[<vendor>]:<99000007><timestamp><CMMac><modelName> RM <ProcessName> process not running, restarting it
+RDKB_SELFHEAL : <128>CABLEMODEM[<vendor>]:<99000000><timestamp><CMMac><modelName> <reason> Rebooting device as part of corrective action
+```
+
+The process restart log is also written to `/rdklogs/logs/systemd_processRestart.log` for service-level restarts on systemd platforms.
+
+---
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Deployment" icon="server" href="/operations/deployment">
+    Prerequisites, build steps, configuration files, and startup verification.
+  </Card>
+  <Card title="Self-heal module" icon="heart-pulse" href="/modules/self-heal">
+    Architecture and configuration of the self-healing engine.
+  </Card>
+  <Card title="WAN connectivity" icon="globe" href="/modules/wan-connectivity">
+    How the WAN connectivity checker works and its configuration parameters.
+  </Card>
+  <Card title="Health monitoring" icon="gauge" href="/modules/health-monitoring">
+    Resource monitoring, memory tracking, and threshold configuration.
+  </Card>
+</CardGroup>

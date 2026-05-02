@@ -1,0 +1,268 @@
+---
+title: "RBus Events Published and Subscribed by TandD"
+description: "Reference for all RBus events published and subscribed by the RDK-B Test and Diagnostic component, including event paths, triggers, and subscriber components."
+---
+
+The Test and Diagnostic component (`TestAndDiagnosticsRbus`) is a first-class RBus participant. It publishes health, diagnostic, and recovery events that other RDK-B components subscribe to, and it subscribes to interface and gateway state events from WAN Manager and other middleware. All RBus activity flows through a single handle (`g_rbusHandle`) opened at startup via `tadRbusInit()`.
+
+<Note>
+RBus must be active before the component initializes. `tadRbusInit()` calls `rbus_checkStatus()` and returns `RBUS_ERROR_NOT_INITIALIZED` if the bus is not ready, preventing the component from starting. Ensure `ccsp-msg-bus.service` is running before `CcspTandDSsp`.
+</Note>
+
+---
+
+## Initialization Pattern
+
+The component registers under the component name `"TestAndDiagnosticsRbus"` (the `TAD_COMPONENT_NAME` macro in `tad_rbus_apis.h`):
+
+```c
+// tad_rbus_apis.c
+rbusError_t tadRbusInit()
+{
+    int rc = RBUS_ERROR_SUCCESS;
+
+    if(RBUS_ENABLED != rbus_checkStatus())
+    {
+        CcspTraceError(("%s: RBUS not available. Events are not supported\n", __FUNCTION__));
+        return RBUS_ERROR_NOT_INITIALIZED;
+    }
+
+    rc = rbus_open(&g_rbusHandle, TAD_COMPONENT_NAME);
+    if (rc != RBUS_ERROR_SUCCESS)
+    {
+        CcspTraceError(("Test&Diagnostic rbus initialization failed\n"));
+        rc = RBUS_ERROR_NOT_INITIALIZED;
+        return rc;
+    }
+
+    return rc;
+}
+```
+
+At shutdown, `tadTerminate()` closes the handle cleanly:
+
+```c
+rbusError_t tadTerminate()
+{
+    int rc = rbus_close(g_rbusHandle);
+    return rc;
+}
+```
+
+The WAN connectivity checker has its own RBus registration (`CosaWanCnctvtyChk_RbusInit()` in `cosa_wanconnectivity_rbus_apis.h`) and manages its own element registration/unregistration cycle via `CosaWanCnctvtyChk_Reg_elements()` and `CosaWanCnctvtyChk_UnReg_elements()`.
+
+---
+
+## Registered Namespaces
+
+The component registers ownership of the following TR-181 namespaces on the RBus message bus at startup:
+
+| Namespace | Purpose |
+|---|---|
+| `Device.SelfHeal.` | Self-healing parameters, connectivity test configuration, resource monitor thresholds |
+| `Device.IP.Diagnostics.` | IP ping, traceroute, download/upload diagnostic parameters and state |
+| `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.` | Log upload triggers and device operations management |
+
+<Note>
+Registering these namespaces is a prerequisite defined in the RDK-B Platform and Integration Requirements. Other components that need to read or set parameters in these namespaces do so through RBus method calls directed at `TestAndDiagnosticsRbus`.
+</Note>
+
+---
+
+## Events Published
+
+<Tabs>
+  <Tab title="DeviceHealthEvent">
+
+**Event topic path:**
+```
+Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.Logging.xOpsDMUploadLogsNow
+```
+
+**Trigger condition:** Published when the health monitor detects a threshold violation or critical system failure that warrants log collection and upload. This is triggered programmatically (not by a timer) when the self-heal engine or resource monitor identifies a critical condition.
+
+**Subscriber components:** CcspPandM, Telemetry subsystem, WebUI
+
+**Behavior:** Subscribing components receive the event and initiate their own log collection or alerting workflows. CcspPandM typically forwards the signal to the ACS server for remote diagnostics.
+
+**Example subscriber code pattern:**
+```c
+rbusError_t rc = rbus_subscribeToEvent(
+    rbusHandle,
+    "Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.Logging.xOpsDMUploadLogsNow",
+    eventHandler,
+    NULL,
+    NULL,
+    NULL
+);
+```
+
+  </Tab>
+  <Tab title="ConnectivityStatusEvent">
+
+**Event topic path:**
+```
+Device.SelfHeal.ConnectivityTest.X_RDKCENTRAL-COM_pingStatus
+```
+
+**Trigger condition:** Published whenever a WAN connectivity ping test changes the connectivity status — either a transition from connected to disconnected, or a recovery event from disconnected back to connected. Frequency is governed by `Device.SelfHeal.ConnectivityTest.PingInterval`.
+
+**Subscriber components:** WAN Manager, CcspPandM
+
+**Behavior:** WAN Manager uses this event to coordinate failover and interface selection decisions. CcspPandM logs the connectivity change and may trigger provisioning re-validation.
+
+**Publishing function:** `WANCNCTVTYCHK_PublishEvent()` in `cosa_wanconnectivity_apis.h`:
+```c
+rbusError_t WANCNCTVTYCHK_PublishEvent(
+    char* event_name,
+    uint32_t eventNewData,
+    uint32_t eventOldData
+);
+```
+
+The `eventNewData` and `eventOldData` values correspond to the `monitor_result_t` enum:
+```c
+typedef enum _monitor_result {
+    MONITOR_RESULT_UNKNOWN       = 0,
+    MONITOR_RESULT_CONNECTED     = 1,
+    MONITOR_RESULT_DISCONNECTED  = 2,
+} monitor_result_t;
+```
+
+  </Tab>
+  <Tab title="DiagnosticCompleteEvent">
+
+**Event topic path:**
+```
+Device.IP.Diagnostics.X_RDKCENTRAL-COM_DiagnosticsState
+```
+
+**Trigger condition:** Published when any IP diagnostic test (ping, traceroute, download, upload) transitions its `DiagnosticsState` to `Complete` or an error state. This notifies waiting clients that results are available.
+
+**Subscriber components:** WebUI, ACS Server, Network Management Systems
+
+**Behavior:** Upon receiving this event, subscribers read the corresponding result parameters from the data model (e.g., `Device.IP.Diagnostics.IPPing.SuccessCount`). This decouples the diagnostic execution from the client's polling model.
+
+**State machine context:** The event is published by the `CosaDmlDiagSetState()` function (declared in `cosa_diagnostic_apis.h`) when it finalizes a diagnostic result and calls `PSM_Set_Record_Value()` to persist the outcome.
+
+  </Tab>
+  <Tab title="SelfHealActionEvent">
+
+**Event topic path:**
+```
+Device.SelfHeal.ResourceMonitor.X_RDKCENTRAL-COM_UsageComputeWindow
+```
+
+**Trigger condition:** Published when the resource monitor completes a usage computation window and the self-heal engine takes or completes a corrective action. This signals that resource conditions have been evaluated and remediation (if warranted) has been attempted.
+
+**Subscriber components:** CcspPandM, Logging Services
+
+**Behavior:** Logging services use this event to record resource events in the system health log. CcspPandM may forward resource utilization data to the ACS server.
+
+**Resource thresholds** that trigger this event are configured via `Device.SelfHeal.ResourceMonitor.AvgCpuThreshold`, `Device.SelfHeal.ResourceMonitor.AvgMemThreshold`, and `Device.SelfHeal.ResourceMonitor.MonIntervalTime`.
+
+  </Tab>
+  <Tab title="ThermalAlertEvent">
+
+**Event topic path:**
+```
+Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable
+```
+
+**Trigger condition:** Published when the ThermalControl module detects that a temperature threshold has been breached. The event signals all middleware components to take platform-appropriate protective measures (throttling, fan speed increase, non-critical service suspension).
+
+**Subscriber components:** All middleware components (broadcast alert)
+
+**Behavior:** Receiving components reduce their operational intensity to help bring temperatures back within safe ranges. The TandD component itself enters maintenance mode, suspending non-critical diagnostic operations.
+
+**Platform note:** Thermal data is obtained from `thermal_hal_getCurrentTemperature()` via the Thermal HAL. If the platform does not support a Thermal HAL, this event will not be published.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Events and State Subscribed To
+
+Beyond publishing its own events, the component subscribes to events from other RDK-B components:
+
+| Source Component | Event / Parameter | How TandD Uses It |
+|---|---|---|
+| WAN Manager | `Device.X_RDK_WanManager.InterfaceAvailableStatus` | Triggers WAN interface initialization (`ALIAS_CHECK_DML` in `cosa_wanconnectivity_apis.h`); the active gateway is tracked via `Device.X_RDK_GatewayManagement.ActiveGateway` |
+| WAN Manager | Active gateway status changes | `CosaWanCnctvtyChk_SubscribeActiveGW()` subscribes to gateway changes; `handle_actv_status_event()` processes new status |
+| DNS Client | `Device.DNS.Client.ServerNumberOfEntries` | WAN checker monitors DNS server count changes to update its internal DNS server list for connectivity tests |
+| DNS Client | `Device.DNS.Client.Server.{i}.DNSServer` | Fetches updated DNS server IP addresses for WAN connectivity probe targets |
+
+**Subscription management** for WAN connectivity uses:
+```c
+ANSC_STATUS CosaWanCnctvtyChk_SubscribeActiveGW(void);
+ANSC_STATUS CosaWanCnctvtyChk_UnSubscribeActiveGW(void);
+```
+
+---
+
+## How External Components Subscribe to TandD Events
+
+Any RDK-B component can subscribe to the events published by Test and Diagnostic using the standard RBus subscription API. The component must be registered on the bus before subscribing.
+
+**Subscription example (C):**
+
+```c
+#include <rbus/rbus.h>
+
+static void onConnectivityStatusChange(
+    rbusHandle_t handle,
+    rbusEvent_t const* event,
+    rbusEventSubscription_t* subscription)
+{
+    rbusValue_t newVal = rbusObject_GetValue(event->data, "value");
+    uint32_t status = rbusValue_GetUInt32(newVal);
+    // status: 1=CONNECTED, 2=DISCONNECTED
+}
+
+// During component initialization:
+rbusHandle_t myHandle;
+rbus_open(&myHandle, "MyComponentName");
+
+rbus_subscribeToEvent(
+    myHandle,
+    "Device.SelfHeal.ConnectivityTest.X_RDKCENTRAL-COM_pingStatus",
+    onConnectivityStatusChange,
+    NULL,   // filter
+    NULL,   // userData
+    NULL    // subscription handle out
+);
+```
+
+<Tip>
+Always unsubscribe from events during component shutdown using `rbus_unsubscribeFromEvent()` to prevent orphaned subscriptions that consume resources on the bus.
+</Tip>
+
+---
+
+## Error Handling
+
+<Warning>
+If `tadRbusInit()` returns `RBUS_ERROR_NOT_INITIALIZED`, the component will continue starting but all RBus event publishing will be silently skipped. No TR-181 parameter changes will be propagated to other components. Check that `ccsp-msg-bus.service` is active and `rbus_checkStatus()` returns `RBUS_ENABLED` before starting `CcspTandDSsp`.
+</Warning>
+
+The WAN connectivity publisher (`WANCNCTVTYCHK_PublishEvent`) follows the same pattern — if RBus is unavailable, events are dropped and errors are logged via `WANCHK_LOG_ERROR()` (mapped to `RDK_LOG_ERROR` in `"LOG.RDK.WANCNCTVTYCHK"`).
+
+---
+
+## Related Pages
+
+<CardGroup cols={2}>
+  <Card title="TR-181 Parameters" href="/configuration/tr181-parameters">
+    The data model parameters that back these RBus event topics.
+  </Card>
+  <Card title="WAN Connectivity Module" href="/modules/wan-connectivity">
+    Detailed architecture of the WAN connectivity checker.
+  </Card>
+  <Card title="Self-Heal Module" href="/modules/self-heal">
+    How self-heal actions are triggered and reported.
+  </Card>
+  <Card title="HAL Integration" href="/configuration/hal-integration">
+    Platform APIs that feed data into the event pipeline.
+  </Card>
+</CardGroup>

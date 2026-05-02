@@ -1,0 +1,76 @@
+---
+title: "Introduction to the RDK-B Test and Diagnostic Component"
+description: "Learn what the TandD component does, its role in the RDK-B middleware stack, and the three service layers that keep broadband gateways healthy."
+---
+
+The Test and Diagnostic component (`CcspTandDSsp`) is a core RDK-B middleware module that serves as the central hub for proactive device health management on broadband gateway devices. It combines network connectivity testing, intelligent self-healing, and continuous system health monitoring into a single service — coordinated through well-defined interfaces so it integrates cleanly with the rest of the RDK-B ecosystem.
+
+## Three service layers
+
+TandD is structured into three distinct operational layers that work together:
+
+**Network diagnostics** validates end-to-end connectivity and measures performance. This layer executes ICMP ping, UDP echo, traceroute, DNS lookup, and upload/download bandwidth tests. Results are exposed through the TR-181 `Device.IP.Diagnostics` data model, making them accessible to ACS servers, web UIs, and remote management agents over TR-069 or USP.
+
+**Self-healing and recovery** detects and remediates common failures automatically. When the component identifies a connectivity loss, memory leak, process crash, or configuration corruption, it triggers remediation scripts and recovery procedures without requiring manual intervention. Aggressive self-heal mode activates early in the boot cycle (after 5 minutes of uptime) to catch issues before they affect users.
+
+**System health monitoring** runs continuously in the background. It tracks CPU utilization, memory usage, thermal conditions, and device performance metrics. When thresholds are breached, it generates health events published over RBus and can throttle diagnostics or enter resource conservation mode to protect system stability.
+
+## Integration with the RDK-B ecosystem
+
+TandD integrates with several RDK-B components through standardized interfaces:
+
+| Component | Integration purpose |
+|-----------|-------------------|
+| **CcspCr** (Component Registry) | Component registration, health event subscription, and lifecycle management |
+| **CcspPandM** (Provisioning & Management) | Configuration synchronization and factory reset coordination |
+| **CcspPsm** (Persistent Storage Manager) | Storing diagnostic results and configuration parameters across reboots |
+| **OneWifi** | WiFi interface diagnostics and connectivity validation |
+| **WAN Manager** | WAN connectivity monitoring and interface status reporting |
+
+At the platform level, TandD makes HAL API calls for hardware-specific operations including memory status (`platform_hal_GetMemoryStatus()`), CPU temperature (`platform_hal_GetCPUTemperature()`), network interface statistics (`nethal_getInterfaceStats()`), and thermal management (`thermal_hal_getCurrentTemperature()`). These HAL symbols are platform-provided and not defined in the TandD repository itself.
+
+For messaging, the component registers RBus namespaces including `Device.SelfHeal.`, `Device.IP.Diagnostics.`, and `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.` to publish events and respond to parameter requests from other components and management systems.
+
+<Note>
+TandD must start after `ccsp-msg-bus.service`, `ccsp-cr.service`, and `ccsp-psm.service`. On some platforms the service is installed as `CcspTandDSsp`; on others it runs as `test-and-diagnostic.service`.
+</Note>
+
+## Key capabilities
+
+<CardGroup cols={2}>
+  <Card title="Network connectivity diagnostics" icon="network-wired">
+    ICMP ping, traceroute, DNS lookup, and bandwidth testing exposed via TR-181 `Device.IP.Diagnostics` parameters.
+  </Card>
+  <Card title="Self-healing and recovery" icon="heart-pulse">
+    Automatic detection and remediation of connectivity failures, memory leaks, process crashes, and service restarts via `selfheal_bootup.sh` and `selfheal_aggressive.sh`.
+  </Card>
+  <Card title="WAN connectivity validation" icon="globe">
+    Periodic WAN checks with configurable intervals, failure thresholds, and active/passive monitor threads for reliable internet access.
+  </Card>
+  <Card title="System health monitoring" icon="gauge">
+    Continuous CPU, memory, and thermal tracking with threshold-based alerting and RBus event publishing.
+  </Card>
+  <Card title="Latency measurement" icon="stopwatch">
+    Per-device network latency analysis using xNetSniffer and xNetDP for performance optimization and QoS decisions.
+  </Card>
+  <Card title="Thermal management" icon="thermometer">
+    Temperature monitoring with fan control, performance throttling, and over-temperature protection via the Thermal HAL.
+  </Card>
+  <Card title="Image health verification" icon="shield-check">
+    Firmware integrity validation and system image health checks to detect corruption and ensure stability.
+  </Card>
+  <Card title="Device prioritization" icon="list-ol">
+    Bandwidth allocation and QoS management based on device priorities and traffic classification (enabled via `--enable-device_prioritization`).
+  </Card>
+</CardGroup>
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    Understand the modular design, threading model, IPC mechanisms, and component state flow.
+  </Card>
+  <Card title="Getting started" icon="rocket" href="/getting-started">
+    Build the component, configure dependencies, deploy the binary, and verify the service is running.
+  </Card>
+</CardGroup>

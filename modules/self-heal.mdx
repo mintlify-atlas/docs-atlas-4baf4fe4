@@ -1,0 +1,268 @@
+---
+title: "Self-Heal Engine: Automated Device Recovery"
+description: "How the RDK-B self-heal engine detects connectivity failures, monitors system resources, and executes corrective actions up to router reboots automatically."
+---
+
+The **Self-Heal Engine** implements the automatic recovery layer of the Test and Diagnostic component. Rather than waiting for user reports, it continuously monitors gateway connectivity, system resource consumption, and critical process health, then takes the least-disruptive corrective action available — from restarting a single service to scheduling a router reboot — to restore normal operation.
+
+<CardGroup cols={2}>
+  <Card title="Connectivity testing" icon="wifi">
+    Periodic ICMP pings to IPv4/IPv6 gateways and configurable server lists. Triggers corrective action when all probes fail.
+  </Card>
+  <Card title="Resource monitoring" icon="cpu">
+    Tracks CPU load over a 5-minute window and memory utilisation against configurable thresholds. Escalates to `rebootNeeded` on sustained overload.
+  </Card>
+  <Card title="Process health monitoring" icon="activity">
+    `task_health_monitor.sh` checks critical processes (PSM, PAM, dnsmasq, dibbler, CcspCrSsp) and restarts or reboots as needed.
+  </Card>
+  <Card title="Cron and daemon modes" icon="clock">
+    Scripts run either as a long-lived daemon or via cron, controlled by `SELFHEAL_EXECUTION_MODE` and managed through `CosaSelfHealAPIModifyCronSchedule`.
+  </Card>
+</CardGroup>
+
+## Self-healing philosophy
+
+Self-healing in RDK-B operates at two levels:
+
+- **Proactive recovery** — scripts run on a schedule (every 15–60 minutes depending on configuration) and check known failure modes before users notice them. Examples include verifying interface addresses, validating dnsmasq configuration, and detecting process zombies.
+- **Reactive recovery** — triggered immediately when a threshold is crossed (memory usage, CPU load, ping failure count). Reactive paths execute `resetNeeded` or `rebootNeeded` from `corrective_action.sh`, which applies graduated responses: service restart first, router reboot only when repeated failures or safety thresholds are met.
+
+<Tip>
+Self-heal scripts enforce a 15-minute grace period after boot (`BOOTUP_TIME_SEC` must exceed 900 seconds) to avoid false positives during normal system initialisation.
+</Tip>
+
+## Shell script infrastructure
+
+### selfheal_bootup.sh
+
+Runs once per boot via a cron entry that removes itself (`removeCron "selfheal_bootup.sh"`) after execution. It performs the most comprehensive post-boot checks:
+
+- Verifies CM interface (`wan0` or `privbr`) has an IP address.
+- Checks that CcspCr, PSM, and PAM processes are running and responsive.
+- Validates `brlan0`/`brlan1` and their associated VLAN interfaces are up with IP addresses.
+- Inspects dnsmasq configuration for missing interface entries and fires `sysevent set dhcp_server-restart` to recover.
+- Cleans up corrupted PSM MacFilter database entries if WiFi has not yet initialised.
+- Checks for WAN IP when Ethernet WAN is enabled; reboots after two consecutive failures with reason `missing_wan_ip`.
+
+```bash
+# Example: process crash detection in selfheal_bootup.sh
+PSM_PID=$(busybox pidof PsmSsp)
+if [ "$PSM_PID" == "" ]; then
+    echo_t "RDKB_PROCESS_CRASHED : PSM_process is not running, need to reboot the unit"
+    dmcli eRT setv Device.DeviceInfo.X_RDKCENTRAL-COM_LastRebootReason string Psm_crash
+    touch $needSelfhealReboot
+    $RDKLOGGER_PATH/backupLogs.sh "true" "PSM"
+fi
+```
+
+### self_heal_connectivity_test.sh
+
+Runs periodically (either as a daemon sleeping for `ConnTest_PingInterval` minutes, or triggered by cron) to validate WAN connectivity:
+
+1. Reads `WAN_INTERFACE` from `getWanInterfaceName()`.
+2. Determines IPv4 gateway from `sysevent get default_router` and IPv6 gateway from the neighbor table or default route.
+3. Executes `ping -I $WAN_INTERFACE -c $PINGCOUNT -w $RESWAITTIME` for both address families.
+4. Iterates through the `Ipv4_PingServer_*` and `Ipv6_PingServer_*` syscfg lists.
+5. If all probes fail and `ConnTest_CorrectiveAction` is `true`, calls `resetNeeded "" PING`.
+
+A random initial delay (10–59 minutes) spreads load across a fleet, implemented by `calcRandTimetoStartPing()`.
+
+```bash
+# Connectivity test corrective action trigger
+if [ "$ping4_success" -ne 1 ] && [ "$ping6_success" -ne 1 ]; then
+    echo_t "RDKB_SELFHEAL : Ping to both IPv4 and IPv6 servers are failed."
+    if [ $(getCorrectiveActionState) = "true" ]; then
+        echo_t "RDKB_SELFHEAL : Taking corrective action"
+        resetNeeded "" PING
+    fi
+fi
+```
+
+### selfheal_aggressive.sh
+
+A broader health check script that handles WAN interface recovery, DHCPv6 client health, dibbler server restoration, and peer-ping validation on multi-core platforms. It is structured around the `SELFHEAL_TYPE` variable (`BASE`, `TCCBR`, or `SYSTEMD`) to accommodate platform differences.
+
+Key checks include:
+- Validating that `brlan0` and `brlan1` are up with IP addresses; firing `sysevent set multinet-down/up` to recreate them if not.
+- Restarting dnsmasq if it is not running or if a zombie instance is detected.
+- Recovering dibbler-server from DAD-failed state on `brlan0`.
+- Bringing down and up the Ethernet WAN physical port when `erouter0` has no IP.
+
+## Connectivity test parameters
+
+These parameters are stored in `syscfg.db` and exposed via TR-181 under `Device.SelfHeal.ConnectivityTest.*`.
+
+| Parameter | Syscfg key | Default | Description |
+|-----------|-----------|---------|-------------|
+| `PingInterval` | `ConnTest_PingInterval` | 60 | Minutes between connectivity test runs |
+| `PingCount` | `ConnTest_NumPingsPerServer` | 3 | ICMP packets sent per server per test |
+| `WaitTime` | `ConnTest_PingRespWaitTime` | 1000 | Response wait time in milliseconds |
+| `MinPingServer` | — | — | Minimum number of servers that must respond |
+| `RouterRebootInterval` | — | — | Minimum minutes between self-heal-triggered reboots |
+| `CorrectiveAction` | `ConnTest_CorrectiveAction` | — | Whether to call `resetNeeded` on failure |
+
+These map directly to fields in `COSA_DML_CONNECTIVITY_TEST`:
+
+```c
+typedef struct _PCOSA_DML_CONNECTIVITY_TEST {
+    BOOL  CorrectiveAction;
+    ULONG PingInterval;
+    ULONG PingCount;
+    ULONG WaitTime;
+    ULONG MinPingServer;
+    ULONG IPv4EntryCount;
+    PCOSA_DML_SELFHEAL_IPv4_SERVER_TABLE pIPv4Table;
+    ULONG IPv6EntryCount;
+    PCOSA_DML_SELFHEAL_IPv6_SERVER_TABLE pIPv6Table;
+    int   RouterRebootInterval;
+} COSA_DML_CONNECTIVITY_TEST, *PCOSA_DML_CONNECTIVITY_TEST;
+```
+
+## Resource monitoring
+
+`resource_monitor.sh` is the primary resource tracking script. It runs as either a cron job or a daemon loop, with a configurable `resource_monitor_interval` (default 15 minutes).
+
+### Memory threshold check
+
+```bash
+totalMemSys=$(free | awk 'FNR == 2 {print $2}')
+usedMemSys=$(free  | awk 'FNR == 2 {print $3}')
+AvgMemUsed=$(( (usedMemSys * 100) / totalMemSys ))
+
+MEM_THRESHOLD=$(syscfg get avg_memory_threshold)
+if [ "$AvgMemUsed" -ge "$MEM_THRESHOLD" ]; then
+    rebootNeeded RM MEM MEM_THRESHOLD 1
+fi
+```
+
+### CPU threshold check
+
+The script samples `/proc/stat` twice with a 30-second interval (`DELAY=30`) to calculate instantaneous CPU load. If this exceeds the threshold it enters a 5-minute monitoring window (10 × 30-second samples) to compute a sustained average. Threshold breaches in that window trigger:
+
+- Telemetry notification `SYS_ERROR_5min_avg_cpu_100`
+- Top-process logging for diagnostics
+- On XB3 devices: `rebootNeeded RM DS_MANAGER_HIGH_CPU` if `downstream_manager` consumes more than 25% of CPU
+
+```bash
+CPU_THRESHOLD=$(syscfg get avg_cpu_threshold)
+if [ "$Curr_CPULoad_Avg" -ge "$CPU_THRESHOLD" ]; then
+    # Log top processes, notify telemetry, conditionally reboot
+fi
+```
+
+Resource monitor thresholds are held in `COSA_DML_RESOUCE_MONITOR`:
+
+```c
+typedef struct _COSA_DML_RESOUCE_MONITOR {
+    ULONG MonIntervalTime;    /* minutes between resource checks */
+    ULONG AvgCpuThreshold;   /* CPU % that triggers escalation */
+    ULONG AvgMemThreshold;   /* Memory % that triggers escalation */
+} COSA_DML_RESOUCE_MONITOR, *PCOSA_DML_RESOUCE_MONITOR;
+```
+
+## Process health monitoring
+
+`task_health_monitor.sh` is called from `resource_monitor.sh` during normal (non-battery) operation. It checks each critical process in turn:
+
+<AccordionGroup>
+  <Accordion title="CcspCr (Component Registry)">
+    Queries `com.cisco.spvtg.ccsp.CR.Name` via dmcli. If the query times out or the process is not found, triggers `rebootNeeded RM CR CR_crash 1`. On XB3, verifies ATOM communication via SSH before rebooting.
+  </Accordion>
+  <Accordion title="PSM (Persistent Storage Manager)">
+    Checks `busybox pidof PsmSsp`. If absent, calls `resetNeeded psm PsmSsp`. If present but unresponsive to dmcli queries, kills and restarts the process (or uses systemctl on SYSTEMD platforms).
+  </Accordion>
+  <Accordion title="PAM (Provisioning and Management)">
+    Checks `busybox pidof CcspPandMSsp`. Absence triggers `resetNeeded pam CcspPandMSsp` and removes `/tmp/pam_initialized` to force a clean reinitialisation.
+  </Accordion>
+  <Accordion title="dnsmasq">
+    Verifies the process is running and not in zombie state. Absent: fires `sysevent set dhcp_server-restart`. Zombie: kills and restarts. Also verifies brlan0/brlan1 appear in `/var/dnsmasq.conf`.
+  </Accordion>
+  <Accordion title="dibbler-server">
+    Checks that dibbler-server is running when DHCPv6 is active and bridge mode is off. Handles DAD-failed state by toggling `disable_ipv6` on `brlan0` and restarting the DHCPv6 client chain.
+  </Accordion>
+  <Accordion title="telemetry2_0">
+    The `self_heal_t2` function checks memory consumption (floor 30,000 KB), log file staleness (18-minute timeout), and rbus communication health. Any failure sets `restartNeeded=1` and kills and restarts the process via `/lib/rdk/dcm.service`.
+  </Accordion>
+</AccordionGroup>
+
+## CronJob vs daemon mode
+
+Self-heal scripts support two execution modes, controlled by `SELFHEAL_EXECUTION_MODE`:
+
+| Mode | Value | Behaviour |
+|------|-------|-----------|
+| Cron | `CRON` | Script exits after each run; cron re-invokes it on schedule. Uses lock files to prevent concurrent execution. |
+| Daemon | anything else | Script loops internally, sleeping for the configured interval between runs. |
+
+The `CosaSelfHealAPIModifyCronSchedule` C function (declared in `cosa_selfheal_apis.h`) adds or removes the self-heal cron entries:
+
+```c
+/* cosa_selfheal_apis.h */
+VOID CosaSelfHealAPIModifyCronSchedule(BOOL bForceRun);
+```
+
+When `bForceRun` is `TRUE`, the function writes an immediate cron trigger. When self-heal is disabled globally, `manage_self_heal_cron_state(FALSE)` removes all self-heal cron entries.
+
+Helper functions `start_self_heal_scripts()` and `stop_self_heal_scripts()` start or terminate the daemon-mode processes directly when cron mode is not in use.
+
+## Self-heal lifecycle APIs
+
+The `COSA_DATAMODEL_SELFHEAL` object is created and initialised once during component startup:
+
+```c
+/* cosa_selfheal_apis.h */
+ANSC_HANDLE CosaSelfHealCreate(VOID);
+ANSC_STATUS CosaSelfHealInitialize(ANSC_HANDLE hThisObject);
+ANSC_STATUS CosaSelfHealRemove(ANSC_HANDLE hThisObject);
+```
+
+`CosaSelfHealInitialize` loads persistent configuration from PSM, populates the `pConnTest` and `pResMonitor` sub-structures, reads the IPv4 and IPv6 ping server lists into `IPV4PingServerList` and `IPV6PingServerList`, and triggers the initial cron schedule setup.
+
+### DNS ping test
+
+The `DNSPingTest_Enable` flag activates an additional self-heal check in `self_heal_connectivity_test.sh` — it resolves the URL stored in `DNSPingTest_URL` via `nslookup`. If resolution fails and `CorrectiveAction` is enabled, `resetNeeded "" PING` is called. The C APIs to manage this are:
+
+```c
+ANSC_STATUS CosaDmlModifySelfHealDNSPingTestStatus(
+    ANSC_HANDLE hThisObject, BOOL bValue);
+
+ANSC_STATUS CosaDmlModifySelfHealDNSPingTestURL(
+    ANSC_HANDLE hThisObject, PCHAR pString);
+```
+
+## Ping server table management
+
+IPv4 and IPv6 ping server URIs are stored in linked lists and persisted to PSM. The DML table API in `cosa_selfheal_dml.h` provides full CRUD access:
+
+```c
+// Read server entries
+ULONG IPv4PingServerTable_GetEntryCount(ANSC_HANDLE);
+ANSC_HANDLE IPv4PingServerTable_GetEntry(ANSC_HANDLE, ULONG nIndex, ULONG *pInsNumber);
+
+// Add / remove server entries
+ANSC_HANDLE IPv4PingServerTable_AddEntry(ANSC_HANDLE, ULONG *pInsNumber);
+ULONG       IPv4PingServerTable_DelEntry(ANSC_HANDLE, ANSC_HANDLE hInstance);
+```
+
+Changes are committed via `IPv4PingServerTable_Commit` and can be rolled back with `IPv4PingServerTable_Rollback` if validation fails.
+
+<Warning>
+Self-heal reboots are guarded by `MaxRebootCnt` and `MaxResetCnt` in `COSA_DATAMODEL_SELFHEAL`. Exceeding these limits suppresses further reboots to prevent boot loops. Monitor telemetry counters like `SYS_SH_PAM_CRASH_RESTART` to detect persistent failures.
+</Warning>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Health monitoring" href="/modules/health-monitoring">
+    CPU and memory resource tracking scripts and thresholds.
+  </Card>
+  <Card title="WAN connectivity" href="/modules/wan-connectivity">
+    DNS-based WAN health checks that complement gateway ping tests.
+  </Card>
+  <Card title="TR-181 parameters" href="/configuration/tr181-parameters">
+    SelfHeal namespace parameter reference.
+  </Card>
+  <Card title="Operations troubleshooting" href="/operations/troubleshooting">
+    Reading selfheal logs and diagnosing false reboots.
+  </Card>
+</CardGroup>

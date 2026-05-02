@@ -1,0 +1,276 @@
+---
+title: "Deploying CcspTandDSsp on RDK-B Broadband Gateways"
+description: "Build, configure, and start the Test and Diagnostic component on RDK-B gateways, covering component dependencies, build targets, and startup verification."
+---
+
+Deploying the Test and Diagnostic component (`CcspTandDSsp`) requires satisfying a set of RDK-B component and HAL dependencies, building for the target platform, placing the correct configuration files, and starting the service in the right order relative to other middleware. This page walks through each stage in sequence.
+
+## Prerequisites
+
+### RDK-B component dependencies
+
+The following RDK-B components must be present in the build and active at runtime before `CcspTandDSsp` starts:
+
+| Component | Role |
+|-----------|------|
+| **CcspCommonLibrary** | Message bus client library; provides the RBus and DBUS transport used by all CCSP components |
+| **CcspCr** | Component Registry; TandD registers with CcspCr on startup and publishes health events through it |
+| **CcspPsm** | Persistent Storage Manager; TandD reads and writes configuration values through PSM using `PSM_Get_Record_Value()` / `PSM_Set_Record_Value()` |
+| **CcspPandM** | Provisioning and Management; factory reset coordination and `Device.DeviceInfo` parameter synchronization |
+
+### HAL dependencies
+
+| HAL Layer | Minimum version | Purpose |
+|-----------|----------------|---------|
+| Platform HAL | v2.0+ | `platform_hal_GetMemoryStatus()`, `platform_hal_GetCPUTemperature()`, `platform_hal_getSystemUptime()` |
+| Network HAL | — | `nethal_getInterfaceStats()`, `nethal_configureInterface()` for WAN diagnostics |
+| Thermal HAL | — | `thermal_hal_getCurrentTemperature()`, `thermal_hal_setFanSpeed()` (required only when thermal monitoring is enabled) |
+
+<Note>
+HAL symbols are platform-provided and are not defined in the TandD repository. Ensure your platform layer supplies these APIs before attempting to link the component.
+</Note>
+
+### Systemd services
+
+The following systemd services must be active before starting `CcspTandDSsp`:
+
+- `ccsp-msg-bus.service` — RBus/DBUS message broker
+- `ccsp-cr.service` — Component Registry
+- `ccsp-psm.service` — Persistent Storage Manager
+
+On some platform packages the TandD component is installed as `test-and-diagnostic.service` rather than `CcspTandDSsp`. Check your platform's service unit files if the default name does not match.
+
+---
+
+## Build process
+
+<Steps>
+  <Step title="Set up environment variables">
+    Source the environment script for your target platform before invoking the build system. Each script sets the correct cross-compiler paths and sysroot locations.
+
+    <Tabs>
+      <Tab title="PC (simulation)">
+        ```bash
+        source cosa_setenv_pc.sh
+        ```
+      </Tab>
+      <Tab title="CNS">
+        ```bash
+        source cosa_setenv_cns.sh
+        # Sets: COSA_TOOLCHAINS_DIR_CNS (default: /opt/cnstools/arm-2009q1/bin)
+        ```
+      </Tab>
+      <Tab title="TPG">
+        ```bash
+        source cosa_setenv_tpg.sh
+        # Sets: COSA_TOOLCHAINS_DIR_TPG (default: /opt/cisco/CCSP/mips-linux-toolchain-1.2.0/bin)
+        ```
+      </Tab>
+      <Tab title="e4200">
+        ```bash
+        source cosa_setenv_e4200.sh
+        ```
+      </Tab>
+    </Tabs>
+
+    If none of these scripts are sourced, the build system falls back to the following defaults:
+
+    | Variable | Default value |
+    |----------|--------------|
+    | `COSA_TOOLCHAINS_DIR_TPG` | `/opt/cisco/CCSP/mips-linux-toolchain-1.2.0/bin` |
+    | `COSA_TOOLCHAINS_DIR_CNS` | `/opt/cnstools/arm-2009q1/bin` |
+    | `OEBASE` | (must be set for ARM/Yocto builds) |
+  </Step>
+
+  <Step title="Invoke the build">
+    Run `cosa_build` with your target and the `resetup clean` arguments. The `resetup` flag regenerates the build configuration; `clean` removes stale artifacts.
+
+    <Tabs>
+      <Tab title="PC">
+        ```bash
+        ./cosa_build pc resetup clean
+        ```
+      </Tab>
+      <Tab title="CNS">
+        ```bash
+        ./cosa_build cns resetup clean
+        ```
+      </Tab>
+      <Tab title="TPG">
+        ```bash
+        ./cosa_build tpg resetup clean
+        ```
+      </Tab>
+      <Tab title="ARM (Yocto)">
+        Ensure `OEBASE` is set to your Yocto build environment root before building for embedded ARM targets.
+
+        ```bash
+        export OEBASE=/path/to/yocto/build
+        ./cosa_build arm resetup clean
+        ```
+      </Tab>
+      <Tab title="e4200">
+        ```bash
+        ./cosa_build e4200 resetup clean
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Locate build output">
+    After a successful build the output directory follows the pattern `cosa/build/<target>/bbhm/cosa` (or `cc` for some targets):
+
+    | Target | Output directory |
+    |--------|----------------|
+    | PC | `cosa/build/pc/bbhm/cosa` |
+    | CNS | `cosa/build/cns/bbhm/cosa` |
+    | TPG | `cosa/build/tpg/bbhm/cosa` |
+    | e4200 | `cosa/build/e4200/bbhm/cc` |
+
+    The primary binary is `CcspTandDSsp`. Self-heal scripts are installed into `usr/ccsp/tad/` within the output tree.
+  </Step>
+
+  <Step title="Optional: select build type">
+    Append a build-type flag after the target to control optimization and debug symbols:
+
+    | Flag | Compiler options | Use case |
+    |------|-----------------|----------|
+    | `dbg` | `-D_DEBUG -g` | Development and debugging |
+    | `prod` | `-DNDEBUG -O2` | Production firmware |
+    | *(none)* | `-D_DEBUG -O2` | Default: symbols without assertions |
+
+    ```bash
+    # Example: debug build for PC
+    ./cosa_build pc resetup clean dbg
+    ```
+  </Step>
+</Steps>
+
+---
+
+## Configuration files
+
+Three configuration files must be in place before the service starts.
+
+### `/nvram/syscfg.db`
+
+The primary persistent configuration store, managed by CcspPsm. It holds self-heal thresholds (`selfheal_enable`, `MinMemoryThreshold_Value`, `MemFragThreshold_Value`, `max_reboot_count`, `todays_reboot_count`), reboot reason tracking (`X_RDKCENTRAL-COM_LastRebootReason`, `X_RDKCENTRAL-COM_LastRebootCounter`), and other device-wide settings.
+
+Read and written with the `syscfg get` / `syscfg set` / `syscfg commit` utilities. The `syscfg_recover.sh` script can recreate this database if it becomes corrupted — see [Troubleshooting](/operations/troubleshooting) for details.
+
+### `config/TestAndDiagnostic_arm.XML`
+
+The TR-181 data model definition file. It maps `Device.IP.Diagnostics.*`, `Device.SelfHeal.*`, and related TR-181 parameters to the internal DML/TAD layer. Structural changes to the data model require rebuilding the component. The file is installed alongside the binary in `usr/ccsp/tad/`.
+
+### `/etc/ccsp_msg.cfg`
+
+The message bus configuration file consumed by CcspCommonLibrary when connecting to the DBUS/RBus daemon. `CcspTandDSsp` passes `CCSP_MSG_BUS_CFG` to `ssp_TadMbi_MessageBusEngage()` during initialization. A service restart is required after any modifications to this file.
+
+---
+
+## Startup
+
+<Steps>
+  <Step title="Verify prerequisite services are active">
+    Before starting TandD, confirm the message bus, component registry, and persistent storage manager are running:
+
+    ```bash
+    systemctl status ccsp-msg-bus.service
+    systemctl status ccsp-cr.service
+    systemctl status ccsp-psm.service
+    ```
+
+    All three should report `active (running)`.
+  </Step>
+
+  <Step title="Start with cosa_start.sh">
+    The standard method is to copy the entire output directory to the target and run `cosa_start.sh` from within it. This script starts the full CCSP component stack in the correct order.
+
+    ```bash
+    # Copy output to target
+    scp -r cosa/build/pc/bbhm/cosa/ root@<device-ip>:/usr/ccsp/
+
+    # On device: enter the directory and start
+    cd /usr/ccsp/cosa
+    ./cosa_start.sh &
+    ```
+
+    On platforms that use systemd service units, start the dedicated unit instead:
+
+    ```bash
+    systemctl start CcspTandDSsp.service
+    # or, on platforms where it is named differently:
+    systemctl start test-and-diagnostic.service
+    ```
+  </Step>
+
+  <Step title="Set up LD_LIBRARY_PATH for manual testing">
+    When running `CcspTandDSsp` directly outside of `cosa_start.sh`, set the library path so the binary can resolve shared libraries:
+
+    ```bash
+    export LD_LIBRARY_PATH=$PWD:.:$PWD/lib:/usr/lib:$LD_LIBRARY_PATH
+    export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/run/dbus/system_bus_socket
+    ./CcspTandDSsp -subsys eRT.
+    ```
+  </Step>
+
+  <Step title="Verify the service is registered on the message bus">
+    Use `ccsp_bus_client_tool` to confirm `CcspTandDSsp` has registered its TR-181 namespaces with the Component Registry:
+
+    ```bash
+    export LD_LIBRARY_PATH=$PWD:.:$PWD/lib:/usr/lib:$LD_LIBRARY_PATH
+    ./ccsp_bus_client_tool simu getv Device.SelfHeal.
+    ./ccsp_bus_client_tool simu getv Device.IP.Diagnostics.
+    ./ccsp_bus_client_tool simu getv Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.
+    ```
+
+    A successful response lists the registered parameters and their current values. An empty response or a timeout error indicates that the component has not registered — check the self-heal log at `$SELFHEALFILE` and CcspCr logs for details.
+  </Step>
+</Steps>
+
+### RBus namespaces registered at startup
+
+When `CcspTandDSsp` starts, `tadRbusInit()` registers the following top-level namespaces:
+
+| Namespace | Purpose |
+|-----------|---------|
+| `Device.SelfHeal.` | Self-heal configuration, connectivity test parameters, and recovery status |
+| `Device.IP.Diagnostics.` | Ping, traceroute, DNS lookup, and speed test TR-181 parameters |
+| `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.` | Operations management, log upload triggers, and device health events |
+
+### Startup ordering
+
+TandD's `main()` in `source/TandDSsp/ssp_main.c` follows this initialization sequence:
+
+1. Parse command-line arguments (`-subsys`, `-c` for foreground mode)
+2. Fork to daemon (`daemonize()`) unless `-c` is passed
+3. Register signal handlers (SIGTERM, SIGINT, SIGSEGV, SIGBUS, SIGHUP, etc.)
+4. Call `cmd_dispatch('e')` — connects to the message bus, creates the TandD component object, and engages it
+5. Call `tadRbusInit()` — registers RBus data model elements
+6. Call `LatencyMeasurementInit()` — starts the latency measurement subsystem
+7. Conditionally call `updateTimeThread_create()` — starts time synchronization for ethwan or extender mode
+8. Conditionally call `DevicePrioInit()` — starts device prioritization (requires `DEVICE_PRIORITIZATION_ENABLED`)
+9. Enter the main event loop (`sleep(30)` cycles for daemon mode; interactive dispatch for foreground mode)
+
+<Warning>
+Do not start `CcspTandDSsp` before the message bus and CcspCr are ready. The `ssp_TadMbi_MessageBusEngage()` call will fail and the component will not register its TR-181 parameters, leaving self-heal and diagnostic features inactive.
+</Warning>
+
+---
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Troubleshooting" icon="wrench" href="/operations/troubleshooting">
+    Diagnostic commands, common failure modes, and recovery procedures for deployed instances.
+  </Card>
+  <Card title="Build flags" icon="flag" href="/configuration/build-flags">
+    Complete reference for configure options that enable or disable features at compile time.
+  </Card>
+  <Card title="TR-181 parameters" icon="list" href="/configuration/tr181-parameters">
+    Full list of TR-181 data model parameters exposed by the component.
+  </Card>
+  <Card title="Self-heal module" icon="heart-pulse" href="/modules/self-heal">
+    How the self-healing engine detects failures and executes recovery procedures.
+  </Card>
+</CardGroup>

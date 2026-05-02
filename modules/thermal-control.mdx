@@ -1,0 +1,159 @@
+---
+title: "Thermal Control: Temperature and Fan Management"
+description: "Monitor CPU and hardware temperatures, detect fan rotor lock faults, and publish ThermalAlertEvents via RBus to protect gateway hardware from overheating."
+---
+
+The Thermal Control module protects RDK-B gateway hardware by monitoring temperature conditions and fan health. It integrates with the platform HAL for thermal readings, checks fan rotor lock status through the TR-181 data model, and publishes `ThermalAlertEvent` notifications over RBus to all subscribed middleware components when thermal thresholds are breached.
+
+## Purpose and Scope
+
+Thermal management is a critical system health function. The Thermal Control module:
+
+- Reads fan status from `Device.Thermal.Fan.{i}.RotorLock` via `dmcli`
+- Detects rotor lock faults on one or two fans depending on platform configuration
+- Emits structured telemetry log entries when a fault is detected
+- Publishes `ThermalAlertEvent` via RBus to notify other components
+- Integrates with the Data Model Layer through `cosa_thermal_dml.h` for fan parameter access
+
+## Fan Monitoring with check_fan.sh
+
+The `check_fan.sh` script (`source/ThermalCtrl/check_fan.sh`) is the primary fan health check mechanism. It queries `Device.Thermal.FanNumberOfEntries` to determine how many fans are present, then reads the `RotorLock` status for each:
+
+```sh
+NumberOfFan=`dmcli eRT retv Device.Thermal.FanNumberOfEntries`
+
+if [ "$NumberOfFan" = "1" ]; then
+    rotorLock_1=`dmcli eRT retv Device.Thermal.Fan.1.RotorLock`
+elif [ "$NumberOfFan" = "2" ]; then
+    rotorLock_1=`dmcli eRT retv Device.Thermal.Fan.1.RotorLock`
+    rotorLock_2=`dmcli eRT retv Device.Thermal.Fan.2.RotorLock`
+fi
+
+if [ "$rotorLock_1" = "True" ] || [ "$rotorLock_2" = "True" ]; then
+    echo_t "THERMAL:Fan_Rotor_Lock"
+fi
+```
+
+A **rotor lock** indicates that a fan has stopped spinning or is mechanically obstructed. When detected, the script emits the telemetry marker `THERMAL:Fan_Rotor_Lock` via `echo_t`, which is captured to the system log through `log_capture_path.sh`.
+
+<Warning>
+A rotor lock fault means the fan is not rotating. Sustained operation with a locked rotor fan can lead to thermal shutdown or permanent hardware damage. Investigate immediately when this event is logged.
+</Warning>
+
+## TR-181 Data Model Integration
+
+The Thermal Control module exposes fan parameters through the TR-181 data model, implemented in `source/dmltad/cosa_thermal_dml.h`. The `fanInfo_t` structure maps the platform HAL fan state to TR-181 parameters:
+
+```c
+typedef struct fanInfo_s {
+    ULONG    fanIndex;
+    BOOL     status;
+    unsigned speed;
+    unsigned rotorLock;
+    BOOL     maxOverride;
+} fanInfo_t;
+```
+
+The following DML functions manage fan parameter access:
+
+| Function | Purpose |
+|----------|---------|
+| `Fan_GetParamBoolValue()` | Read boolean fan parameters (e.g., `RotorLock`, `MaxOverride`) |
+| `Fan_SetParamBoolValue()` | Set boolean fan parameters |
+| `Fan_GetParamUlongValue()` | Read unsigned long parameters (e.g., `Speed`) |
+| `Fan_Validate()` | Validate pending parameter changes before commit |
+| `Fan_Commit()` | Apply validated parameter changes |
+| `Fan_Rollback()` | Revert changes on validation failure |
+
+### Key TR-181 Parameters
+
+| Parameter Path | Type | Description |
+|----------------|------|-------------|
+| `Device.Thermal.FanNumberOfEntries` | UInt | Number of fans on the platform |
+| `Device.Thermal.Fan.{i}.RotorLock` | Boolean | `True` if fan rotor is locked/stopped |
+| `Device.Thermal.Fan.{i}.Speed` | UInt | Current fan speed |
+| `Device.Thermal.Fan.{i}.MaxOverride` | Boolean | Override maximum speed setting |
+| `Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable` | Boolean | Master enable for thermal protection |
+
+## RBus ThermalAlertEvent
+
+When a temperature threshold breach or fan fault is detected, the Thermal Control module publishes a `ThermalAlertEvent` to the RBus topic:
+
+```
+Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable
+```
+
+All subscribed RDK-B middleware components receive this event. Typical subscribers include CcspPandM (for configuration response), the telemetry subsystem (for remote logging), and any component that needs to reduce activity during a thermal event.
+
+<Note>
+The `ThermalAlertEvent` uses the `Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable` topic path. Components subscribe to this path via the standard RBus subscription API to receive thermal alerts.
+</Note>
+
+## Platform HAL Integration
+
+The Thermal Control module interacts with platform-specific HAL functions for hardware temperature readings. These HAL APIs are platform-provided and not defined in this repository:
+
+| HAL Function (illustrative) | Purpose |
+|-----------------------------|---------|
+| `platform_hal_GetCPUTemperature()` | Retrieve current CPU temperature in °C |
+| `thermal_hal_getCurrentTemperature()` | Read current thermal sensor value |
+| `thermal_hal_setFanSpeed()` | Control fan speed on platforms that support it |
+
+The `Fan_GetParamUlongValue()` and `Fan_GetParamBoolValue()` DML functions invoke these HAL APIs when returning current fan state to TR-181 callers.
+
+## System Health Monitoring Integration
+
+The Thermal Control module is managed by the Health Monitor subsystem within TandD (see architecture diagram in the overview). The Health Monitor triggers periodic thermal checks approximately every 30 seconds:
+
+```
+Timer → TandD → HealthMon → ThermalHAL: Get Current Temperature
+                           → Check Against Thresholds
+                           → Critical? → Publish ThermalAlertEvent
+```
+
+<Accordion title="Health monitoring event flow for thermal alerts">
+
+1. A periodic timer fires in the TandD main loop every 30 seconds.
+2. The Health Monitor collects system health metrics including temperature.
+3. Temperature is compared against configured critical thresholds.
+4. If the temperature exceeds the critical threshold, a `Critical Thermal Alert` is raised internally.
+5. TandD publishes the `ThermalAlertEvent` to all RBus subscribers.
+6. All middleware components are notified and can reduce load or take protective action.
+7. If temperature is normal, health metrics are updated without publishing an event.
+
+</Accordion>
+
+## Configuration
+
+Thermal protection is controlled by the master enable parameter:
+
+```bash
+# Enable thermal protection
+dmcli eRT setv Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable bool true
+
+# Check current fan status
+dmcli eRT retv Device.Thermal.FanNumberOfEntries
+dmcli eRT retv Device.Thermal.Fan.1.RotorLock
+dmcli eRT retv Device.Thermal.Fan.1.Speed
+```
+
+<Tip>
+To check for fan rotor lock events in the system log, search for `THERMAL:Fan_Rotor_Lock` in the telemetry log output captured through the RDK logging infrastructure.
+</Tip>
+
+## Related Topics
+
+<CardGroup cols={2}>
+  <Card title="Health Monitoring" href="/modules/health-monitoring">
+    System health monitoring that triggers thermal checks
+  </Card>
+  <Card title="RBus Events" href="/configuration/rbus-events">
+    ThermalAlertEvent topic and subscriber reference
+  </Card>
+  <Card title="HAL Integration" href="/configuration/hal-integration">
+    Platform HAL APIs used for temperature readings and fan control
+  </Card>
+  <Card title="TR-181 Parameters" href="/configuration/tr181-parameters">
+    Full reference for thermal protection TR-181 parameters
+  </Card>
+</CardGroup>

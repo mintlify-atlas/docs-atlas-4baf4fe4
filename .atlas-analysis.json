@@ -1,0 +1,89 @@
+{
+  "projectType": "general",
+  "projectName": "RDK-B Test and Diagnostic",
+  "projectDescription": "A comprehensive RDK-B middleware component that provides network diagnostics, self-healing, system health monitoring, and automated recovery services for broadband gateway devices.",
+  "theme": "aspen",
+  "primaryColor": "#e26029",
+  "lightColor": "#7c2c7b",
+  "darkColor": "#f69c24",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "introduction",
+              "architecture",
+              "getting-started"
+            ]
+          },
+          {
+            "group": "Core Modules",
+            "pages": [
+              "modules/service-manager",
+              "modules/diagnostic-engine",
+              "modules/self-heal",
+              "modules/wan-connectivity",
+              "modules/health-monitoring"
+            ]
+          },
+          {
+            "group": "Specialized Modules",
+            "pages": [
+              "modules/latency-measurement",
+              "modules/thermal-control",
+              "modules/image-health-checker",
+              "modules/device-prioritization"
+            ]
+          },
+          {
+            "group": "Configuration & Integration",
+            "pages": [
+              "configuration/build-flags",
+              "configuration/tr181-parameters",
+              "configuration/rbus-events",
+              "configuration/hal-integration"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/deployment",
+              "operations/troubleshooting",
+              "operations/changelog"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Network connectivity diagnostics (ping, traceroute, DNS lookup, speed test)",
+    "Intelligent self-healing with automatic recovery for connectivity, memory, and process failures",
+    "WAN connectivity monitoring with configurable failure thresholds and automatic failover",
+    "System health monitoring for CPU, memory, thermal conditions, and device performance",
+    "Latency measurement and analysis for network performance optimization",
+    "Firmware image integrity validation and health checks",
+    "TR-181 data model compliance for standardized parameter access via CWMP",
+    "RBus event publishing for real-time health and diagnostic event propagation",
+    "Device prioritization and QoS management for bandwidth allocation",
+    "CPU/memory fragmentation monitoring and compaction"
+  ],
+  "publicApiSurface": [
+    "Device.IP.Diagnostics.IPPing (TR-181 ping diagnostics)",
+    "Device.IP.Diagnostics.TraceRoute (TR-181 traceroute diagnostics)",
+    "Device.IP.Diagnostics.NSLookup (TR-181 DNS lookup diagnostics)",
+    "Device.IP.Diagnostics.DownloadDiagnostics (TR-181 download speed test)",
+    "Device.IP.Diagnostics.UploadDiagnostics (TR-181 upload speed test)",
+    "Device.SelfHeal.ConnectivityTest (WAN self-heal configuration)",
+    "Device.SelfHeal.ResourceMonitor (Resource monitoring thresholds)",
+    "Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt (Device management events)",
+    "CosaSelfHealCreate() / CosaSelfHealInitialize() (Self-heal lifecycle APIs)",
+    "LatencyMeasurementInit() (Latency measurement initialization)",
+    "DevicePrioInit() (Device prioritization initialization)",
+    "tadRbusInit() (RBus connection and data model registration)",
+    "wancnctvty_chk_active_thread() / wancnctvty_chk_passive_thread() (WAN monitor threads)"
+  ]
+}

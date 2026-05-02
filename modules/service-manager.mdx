@@ -1,0 +1,150 @@
+---
+title: "Service Manager: TandDSsp Central Coordinator"
+description: "How TandDSsp manages the RDK-B Test and Diagnostic component lifecycle, RBus registration, TR-181 data model handling, and coordination of all internal modules."
+---
+
+The **TandDSsp** (Test and Diagnostic Service Support Platform) is the central coordinator of the RDK-B Test and Diagnostic component. It owns the process lifecycle from startup through shutdown, establishes the RBus messaging connection, registers the TR-181 data model, and delegates control to each internal module — diagnostics, self-heal, WAN connectivity, and health monitoring — through a unified initialization sequence.
+
+<CardGroup cols={2}>
+  <Card title="Lifecycle management" icon="play">
+    Controls startup, initialization, active operation, and clean shutdown via SSP action handlers.
+  </Card>
+  <Card title="RBus registration" icon="network">
+    Calls `tadRbusInit()` to create the `TestAndDiagnosticsRbus` handle and register all TR-181 data model elements.
+  </Card>
+  <Card title="TR-181 data model" icon="database">
+    Exposes `Device.IP.Diagnostics.*`, `Device.SelfHeal.*`, and related namespaces for remote management.
+  </Card>
+  <Card title="Module coordination" icon="layout">
+    Initialises latency measurement, device prioritisation (conditional), and time synchronisation threads after bus setup.
+  </Card>
+</CardGroup>
+
+## Key source files
+
+| File | Role |
+|------|------|
+| `source/TandDSsp/ssp_main.c` | Entry point: argument parsing, daemonization, signal handling, `cmd_dispatch`, module init sequence |
+| `source/TandDSsp/ssp_messagebus_interface.c` | Message bus engagement via `ssp_TadMbi_MessageBusEngage` |
+| `source/TandDSsp/ssp_action.c` | `ssp_create_tad` / `ssp_engage_tad` / `ssp_cancel_tad` lifecycle actions |
+| `source/TandDSsp/tad_rbus_apis.h` | Public interface: `tadRbusInit()` and `tadTerminate()` |
+| `source/TandDSsp/ssp_global.h` | Global types, CCSP includes, component name constants |
+
+## Component lifecycle
+
+<Steps>
+  <Step title="Process startup">
+    systemd starts `CcspTandDSsp`. The `main()` function in `ssp_main.c` initialises the Telemetry 2.0 client with `t2_init("CcspTandDSsp")`, parses `-subsys` and `-c` arguments, and sets the global `pComponentName` to `CCSP_COMPONENT_NAME_TAD`.
+  </Step>
+  <Step title="Daemonization">
+    When running in daemon mode (the default), `daemonize()` forks, calls `setsid()`, and redirects standard file descriptors to `/dev/null`. Signal handlers are registered for `SIGTERM`, `SIGINT`, `SIGSEGV`, `SIGBUS`, and others. `SIGPIPE` is ignored.
+  </Step>
+  <Step title="Message bus engagement">
+    `cmd_dispatch('e')` calls `ssp_TadMbi_MessageBusEngage` with the subsystem-qualified component ID and the path defined by `CCSP_COMPONENT_PATH_TAD`. On success it calls `ssp_create_tad()` and `ssp_engage_tad()`, setting `g_bActive = TRUE`.
+
+    ```c
+    rc = sprintf_s(CName, sizeof(CName), "%s%s", g_Subsystem, CCSP_COMPONENT_ID_TAD);
+    ssp_TadMbi_MessageBusEngage(CName, CCSP_MSG_BUS_CFG, CCSP_COMPONENT_PATH_TAD);
+    ssp_create_tad();
+    ssp_engage_tad();
+    ```
+  </Step>
+  <Step title="RBus initialisation">
+    `tadRbusInit()` (declared in `tad_rbus_apis.h`) opens an RBus connection under the component name `"TestAndDiagnosticsRbus"` and registers all TR-181 data model elements, including the `Device.SelfHeal.*`, `Device.IP.Diagnostics.*`, and `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.*` namespaces.
+  </Step>
+  <Step title="Module initialisation">
+    After RBus is ready, `main()` calls:
+
+    - `LatencyMeasurementInit()` — starts the latency measurement subsystem.
+    - `updateTimeThread_create()` — started when Ethernet WAN or extender mode is enabled.
+    - `DevicePrioInit()` — started when compiled with `DEVICE_PRIORITIZATION_ENABLED`.
+  </Step>
+  <Step title="Active operation">
+    The process enters an infinite `sleep(30)` loop (daemon mode) or a character-based interactive loop (console mode). RBus delivers parameter changes and method calls asynchronously via registered callbacks.
+  </Step>
+  <Step title="Shutdown">
+    On `SIGTERM` or console `'q'` command, if `g_bActive` is true, `ssp_cancel_tad()` is called to unload the data model and clean up all registered module objects. `tadTerminate()` closes the RBus connection.
+  </Step>
+</Steps>
+
+## RBus registration — tadRbusInit
+
+`tadRbusInit()` is the single call that establishes the component's RBus identity and registers every parameter and event the component owns.
+
+```c
+/* tad_rbus_apis.h */
+#define TAD_COMPONENT_NAME "TestAndDiagnosticsRbus"
+
+rbusError_t tadRbusInit();
+rbusError_t tadTerminate();
+```
+
+After `tadRbusInit()` returns `RBUS_ERROR_SUCCESS`, other components can subscribe to events and set/get parameters in the registered namespaces. The component publishes events such as `ConnectivityStatusEvent` and `SelfHealActionEvent` through the same RBus handle.
+
+## TR-181 data model handling
+
+The component registers a multi-namespace TR-181 data model covering network diagnostics, self-heal configuration, and device management. Parameter access is implemented in the DML/TAD layer (`source/dmltad/`).
+
+| Namespace | Purpose |
+|-----------|---------|
+| `Device.IP.Diagnostics.IPPing.*` | Ping test configuration and results |
+| `Device.IP.Diagnostics.TraceRoute.*` | Traceroute configuration and results |
+| `Device.IP.Diagnostics.NSLookup.*` | DNS lookup configuration and results |
+| `Device.IP.Diagnostics.DownloadDiagnostics.*` | Download speed test |
+| `Device.IP.Diagnostics.UploadDiagnostics.*` | Upload speed test |
+| `Device.SelfHeal.*` | Self-heal enable, connectivity test parameters, resource monitor thresholds |
+| `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.*` | Log upload and device management operations |
+
+When an external client sets `Device.IP.Diagnostics.IPPing.DiagnosticsState` to `Requested`, the DML handler validates the parameters and calls `CosaDmlDiagScheduleDiagnostic()`, which invokes `COSA_Diag_ScheduleDiagnostic()` in the diagnostic library.
+
+## SSP integration
+
+The SSP (Service Support Platform) is the RDK-B framework that provides component lifecycle management. TandDSsp uses three SSP action functions:
+
+```c
+// Called once after message bus engagement
+ssp_create_tad();    // Allocates and initialises the component object
+ssp_engage_tad();    // Attaches the DML plugin and starts data model processing
+
+// Called on shutdown
+ssp_cancel_tad();    // Detaches the DML plugin, cancels all pending diagnostics
+```
+
+The SSP framework manages component registration with CcspCr (Component Registry) and routes parameter get/set requests from CWMP, WebPA, and other protocol agents to the correct DML handler functions.
+
+## Configuration file loading
+
+<Accordion title="Key configuration files">
+
+| File | Purpose |
+|------|---------|
+| `/etc/ccsp_msg.cfg` | Message bus address and connection parameters; read at startup by the CCSP library |
+| `/nvram/syscfg.db` | Persistent key/value store managed by CcspPsm; holds self-heal thresholds, cron schedules, and device identifiers |
+| `config/TestAndDiagnostic_arm.XML` | TR-181 data model structure definitions and parameter mappings; embedded in the component binary at build time |
+
+</Accordion>
+
+<Note>
+The component registers with CcspCr after message bus engagement. Dependent services such as CcspPandM and OneWifi must not query TandD parameters until after CcspCr confirms TandD registration is complete.
+</Note>
+
+## Signal handling
+
+The `sig_handler` function is registered for all major signals. On fatal signals (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGQUIT`), it calls `_print_stack_backtrace()` to write a backtrace to `/nvram/tadssp_backtrace` before exiting. When compiled with `INCLUDE_BREAKPAD`, Breakpad's exception handler replaces the manual signal registration.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Architecture overview" href="/architecture">
+    Component interaction diagrams and threading model.
+  </Card>
+  <Card title="Diagnostic engine" href="/modules/diagnostic-engine">
+    How TR-181 parameter sets trigger test execution.
+  </Card>
+  <Card title="RBus events reference" href="/configuration/rbus-events">
+    Full list of events published and consumed by TandD.
+  </Card>
+  <Card title="TR-181 parameters" href="/configuration/tr181-parameters">
+    Complete parameter reference for all registered namespaces.
+  </Card>
+</CardGroup>

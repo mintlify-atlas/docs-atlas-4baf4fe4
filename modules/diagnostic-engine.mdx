@@ -1,0 +1,234 @@
+---
+title: "Diagnostic Engine: Network Tests and Result Processing"
+description: "How the bbhm diagnostic library runs ICMP ping, traceroute, DNS lookup, upload/download speed tests, and UDP echo, and updates TR-181 parameters on completion."
+---
+
+The **Diagnostic Engine** implements the full suite of TR-181 network diagnostic tests defined in `Device.IP.Diagnostics.*`. It is built on the `bbhm` (Broadband Home Manager) diagnostic library, which provides independent object instances — `BbhmDiagIpPing`, `BbhmDiagIpTraceroute`, `BbhmDiagNSLookup`, `BbhmDownloadDiag`, `BbhmUploadDiag`, and `BbhmUDPEchoServer` — each managing its own test lifecycle from parameter acceptance through result delivery.
+
+<CardGroup cols={2}>
+  <Card title="IP ping" icon="activity">
+    ICMP echo tests via `g_DiagIpPingObj`. Reports success count, failure count, and min/avg/max RTT.
+  </Card>
+  <Card title="Traceroute" icon="route">
+    UDP or ICMP traceroute via `g_DiagIpTracerouteObj`. Returns per-hop host names, addresses, and RTT strings.
+  </Card>
+  <Card title="DNS lookup" icon="search">
+    NSLookup tests via `g_DiagNSLookupObj`. Resolves hostnames and reports DNS server response times.
+  </Card>
+  <Card title="Speed tests and UDP echo" icon="gauge">
+    Download, upload, and UDP echo server objects, enabled when `RESOURCE_OPTIMIZATION` is not defined.
+  </Card>
+</CardGroup>
+
+## Diagnostic state machine
+
+Each diagnostic object follows a four-state lifecycle. The state is exposed as the `DiagnosticsState` TR-181 parameter and gates whether `COSA_Diag_ScheduleDiagnostic` will launch the test.
+
+```
+None ──► Requested ──► Complete
+                  └──► Error
+```
+
+| State | Numeric value (diag.h) | Meaning |
+|-------|------------------------|---------|
+| `DIAG_ST_NONE` | 0 | No test has been requested since last reset |
+| `DIAG_ST_ACTING` | 1 | Test is in progress |
+| `DIAG_ST_COMPLETE` | 2 | Test finished successfully; results are valid |
+| `DIAG_ST_ERROR` | 3 | Test failed; `diag_err_t` holds the error code |
+
+Error codes defined in `diag.h`:
+
+| Code | Meaning |
+|------|---------|
+| `DIAG_ERR_OK` | Success |
+| `DIAG_ERR_RESOLVE` | Cannot resolve hostname |
+| `DIAG_ERR_MAXHOPS` | Maximum hop count exceeded (traceroute only) |
+| `DIAG_ERR_INTERNAL` | Internal engine error |
+| `DIAG_ERR_NOMEM` | Memory allocation failure |
+
+## Library initialisation
+
+`COSA_Diag_Init()` in `bbhm_diag_lib.c` creates and engages one object instance for each supported diagnostic type. The function is called once during component initialisation:
+
+```c
+/* bbhm_diag_lib.c */
+ANSC_STATUS ANSC_EXPORT_API
+COSA_Diag_Init(void *hMessageBus)
+{
+    g_MessageBusHandle = hMessageBus;
+
+    pDiagIpPingObj = (PBBHM_DIAG_IP_PING_OBJECT)
+        BbhmCreateDiagnosticIpPing(NULL, NULL, NULL);
+
+    pDiagIpTracerouteObj = (PBBHM_DIAG_IP_TRACEROUTE_OBJECT)
+        BbhmCreateDiagnosticIpTraceroute(NULL, NULL, NULL);
+
+    pDiagNSLookupObj = (PBBHM_DIAG_NS_LOOKUP_OBJECT)
+        BbhmCreateDiagnosticNSLookup(NULL, NULL, NULL);
+
+#if !defined(RESOURCE_OPTIMIZATION)
+    pDiagDownloadObj = (PBBHM_DOWNLOAD_DIAG_OBJECT)
+        BbhmCreateDownloadDiag(NULL, NULL, NULL);
+
+    pDiagUploadObj = (PBBHM_UPLOAD_DIAG_OBJECT)
+        BbhmCreateUploadDiag(NULL, NULL, NULL);
+
+    pUdpechoObj = (PBBHM_UDP_ECHOSRV_OBJECT)
+        BbhmCreateUDPEchoServer(NULL, NULL, NULL);
+#endif
+
+    /* Engage each object to start background threads */
+    if (pDiagIpPingObj)
+        pDiagIpPingObj->Engage((ANSC_HANDLE)pDiagIpPingObj);
+    /* ... repeat for each object ... */
+
+    return ANSC_STATUS_SUCCESS;
+}
+```
+
+<Note>
+Download, upload, and UDP echo diagnostics are omitted when `RESOURCE_OPTIMIZATION` is defined at compile time. On constrained platforms only ping, traceroute, and DNS lookup are available.
+</Note>
+
+## Request flow: TR-181 parameter set to test execution
+
+The following sequence shows what happens when an ACS or WebUI client sets `Device.IP.Diagnostics.IPPing.DiagnosticsState` to `Requested`:
+
+<Steps>
+  <Step title="TR-181 parameter set received">
+    The DML handler in `cosa_diagnostic_apis.c` receives the `DiagnosticsState = Requested` write. It validates input parameters (host, count, timeout, packet size, interface) and calls `CosaDmlDiagScheduleDiagnostic()`.
+  </Step>
+  <Step title="Schedule diagnostic">
+    `CosaDmlDiagScheduleDiagnostic()` calls `COSA_Diag_ScheduleDiagnostic()` in `bbhm_diag_lib.c`, passing the diagnostic type (`DSLH_DIAGNOSTIC_TYPE_Ping`) and the `PDSLH_PING_INFO` context.
+
+    ```c
+    case DSLH_DIAGNOSTIC_TYPE_Ping:
+        if (pPingInfo->DiagnosticState == DSLH_DIAG_STATE_TYPE_Requested) {
+            returnStatus = g_DiagIpPingObj->SetDiagParams(
+                (ANSC_HANDLE)g_DiagIpPingObj, hDiagInfo);
+            if (returnStatus == ANSC_STATUS_SUCCESS)
+                returnStatus = g_DiagIpPingObj->StartDiag(
+                    (ANSC_HANDLE)g_DiagIpPingObj);
+        }
+        break;
+    ```
+  </Step>
+  <Step title="SetDiagParams and StartDiag">
+    `SetDiagParams` copies the `PDSLH_PING_INFO` fields (host, count, timeout, size, TOS, interface) into the object's internal configuration. `StartDiag` spawns the `COSAIP_pingtest_ProcessThread` worker thread, which performs the actual ICMP operations.
+  </Step>
+  <Step title="Test execution">
+    The ping thread sends ICMP echo requests and records per-packet RTT. The `diag_cfg_t` structure (defined in `diag.h`) carries the test parameters to the low-level implementation:
+
+    ```c
+    typedef struct diag_cfg_s {
+        char     host[257];
+        char     ifname[IFNAMSIZ];
+        char     Interface[DIAG_CFG_REF_STRING_LENGTH + 1];
+        unsigned cnt;     /* number of pings */
+        unsigned timo;    /* timeout ms */
+        unsigned size;    /* packet size bytes */
+        unsigned tos;
+        unsigned maxhop;  /* traceroute only */
+    } diag_cfg_t;
+    ```
+  </Step>
+  <Step title="Result collection">
+    On test completion, `COSA_Diag_GetResults()` is called with `DSLH_DIAGNOSTIC_TYPE_Ping`. It calls `g_DiagIpPingObj->RetrieveResult()` to pull results from the worker thread, then `g_DiagIpPingObj->GetResult()` to return a `ping_stat_t`:
+
+    ```c
+    typedef struct ping_stat_s {
+        unsigned success;
+        unsigned failure;
+        float    rtt_min;
+        float    rtt_avg;
+        float    rtt_max;
+    } ping_stat_t;
+    ```
+  </Step>
+  <Step title="TR-181 parameter update and completion signal">
+    The DML handler maps `ping_stat_t` fields back to TR-181 parameters (`SuccessCount`, `FailureCount`, `MinimumResponseTime`, `AverageResponseTime`, `MaximumResponseTime`) and sets `DiagnosticsState` to `Complete`. `CosaSendDiagCompleteSignal()` then calls `CcspBaseIf_SenddiagCompleteSignal()` to notify the message bus that a diagnostic has finished.
+  </Step>
+</Steps>
+
+## Traceroute results
+
+`tracert_stat_t` holds the per-hop data returned by the traceroute engine:
+
+```c
+typedef struct tracert_hop_s {
+    char     host[257];
+    char     addr[65];     /* IPv4 or IPv6 address string */
+    unsigned icmperr;      /* ICMP error code */
+    char     rtts[256];    /* RTT string for all probes at this hop */
+} tracert_hop_t;
+
+typedef struct tracert_stat_s {
+    unsigned      resptime;
+    unsigned      nhop;
+    tracert_hop_t *hops;
+} tracert_stat_t;
+```
+
+## Diagnostic object management API
+
+The public API in `cosa_diagnostic_apis.h` provides the DML layer with a clean interface to the underlying bbhm objects:
+
+| Function | Purpose |
+|----------|---------|
+| `CosaDiagCreate()` | Allocate the `COSA_DATAMODEL_DIAG` context object |
+| `CosaDiagInitialize()` | Initialise handles for all diagnostic types |
+| `CosaDiagRemove()` | Tear down and free the context object |
+| `CosaDmlDiagScheduleDiagnostic()` | Queue a diagnostic run for the given type |
+| `CosaDmlDiagCancelDiagnostic()` | Stop a running diagnostic |
+| `CosaDmlDiagGetResults()` | Retrieve completed test results |
+| `CosaDmlDiagGetConfigs()` | Retrieve current test configuration |
+| `CosaDmlDiagSetState()` | Set the `DiagnosticsState` directly |
+
+## Cancellation and cleanup
+
+`COSA_Diag_CancelDiagnostic()` and `COSA_Diag_Unload()` provide cancellation and teardown:
+
+```c
+// Cancel a running ping
+g_DiagIpPingObj->StopDiag((ANSC_HANDLE)g_DiagIpPingObj);
+
+// Full teardown on component shutdown
+g_DiagIpPingObj->Cancel((ANSC_HANDLE)g_DiagIpPingObj);
+g_DiagIpPingObj->Remove((ANSC_HANDLE)g_DiagIpPingObj);
+```
+
+<Warning>
+Always call `StopDiag` before `Remove`. Removing an object with an active test thread running can cause resource leaks or memory corruption.
+</Warning>
+
+## Device identification in ping tests
+
+The `diag_pingtest_device_details_t` structure attaches device metadata to ping test results for telemetry correlation:
+
+```c
+typedef struct diag_pingtest_device_details_s {
+    char PartnerID[64];
+    char ecmMAC[32];
+    char DeviceID[256];
+    char DeviceModel[256];
+} diag_pingtest_device_details_t;
+```
+
+Call `diag_pingtest_init()` once at startup and `diag_pingtest_getdevicedetails()` to obtain a pointer to the populated structure.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="TR-181 parameters" href="/configuration/tr181-parameters">
+    Full parameter reference for all diagnostic namespaces.
+  </Card>
+  <Card title="Service manager" href="/modules/service-manager">
+    How TandDSsp initialises the diagnostic library and handles TR-181 writes.
+  </Card>
+  <Card title="WAN connectivity" href="/modules/wan-connectivity">
+    DNS-based WAN health checks that complement the ping diagnostic.
+  </Card>
+  <Card title="Build flags" href="/configuration/build-flags">
+    `RESOURCE_OPTIMIZATION` and other flags that affect diagnostic availability.
+  </Card>
+</CardGroup>

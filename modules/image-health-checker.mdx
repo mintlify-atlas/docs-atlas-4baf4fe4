@@ -1,0 +1,182 @@
+---
+title: "Image Health Checker: Firmware Integrity Validation"
+description: "Validate WiFi configuration integrity and detect firmware-related anomalies at bootup and runtime using IHC store-health and bootup-check modes."
+---
+
+The Image Health Checker (IHC) module validates system configuration integrity and detects anomalous changes that may indicate firmware corruption or unauthorized modification. It runs in two modes — `store-health` to snapshot known-good state, and `bootup-check` to compare post-reboot state against that baseline — reporting discrepancies to the Telemetry 2.0 (T2) framework for remote monitoring.
+
+## Purpose and Design
+
+IHC focuses on three categories of health indicators:
+
+- **WiFi passphrase changes** — detects if private SSID passphrases have reverted to factory default, which may indicate a factory reset was performed without authorization
+- **SSID changes** — monitors private, public (Xfinity hotspot), and secure public SSIDs for unauthorized modifications on 2.4 GHz, 5 GHz, and (on XB8) 6 GHz radios
+- **Connected client counts** — records connected client counts per radio and ethernet at health snapshot time, then checks at bootup whether client counts dropped significantly (zero clients or below 60% of previous count)
+
+The module is invoked with either `store-health` or `bootup-check` as its argument, using those strings directly in the source:
+
+```c
+#define STR_HLTH "store-health"
+#define BT_CHCK  "bootup-check"
+```
+
+## Module Structure
+
+| File | Role |
+|------|------|
+| `ImagehealthChecker.c` | Core logic: SSID comparison, passphrase comparison, client count checking, POD connectivity |
+| `ImagehealthChecker.h` | Module header; includes bus connection and telemetry headers |
+| `IHC_Client.c` | T2 report helpers (`report_t2`) and client count diff calculation (`fnd_cli_diff`) |
+| `ImageHealthChecker_bus_connection.h` | CCSP bus connection interface; declares `ccsp_handler_init()`, `ccsp_handler_exit()`, and `get_tr181param_value()` |
+| `ImageHealthChecker_bus_connection.c` | Bus connection implementation |
+
+## Bus Connection Setup
+
+IHC accesses TR-181 parameters via the CCSP message bus. The bus connection is managed through `ImageHealthChecker_bus_connection.h`:
+
+```c
+int  ccsp_handler_init(void);       // Initialize the CCSP bus connection
+void ccsp_handler_exit(void);       // Clean up the bus connection
+int  get_tr181param_value(const char* path_namespace, char* parm_value, int len);
+```
+
+The `get_tr181param_value()` function is used throughout `ImagehealthChecker.c` to read WiFi parameters such as passphrases, SSIDs, and associated device counts directly from the TR-181 data model at runtime.
+
+Logging is handled through the RDK debug infrastructure with component name `LOG.RDK.IMAGEHEALTHCHECKER`:
+
+```c
+#define COMP_NAME "LOG.RDK.IMAGEHEALTHCHECKER"
+#define DEBUG_INI_NAME "/etc/debug.ini"
+```
+
+## Health Check Operations
+
+### Store-Health Mode
+
+When called with `store-health`, IHC snapshots the current configuration state to `syscfg`:
+
+<Steps>
+  <Step title="Capture passphrase state">
+    For each radio (2G, 5G, and 6G on XB8), reads the current passphrase via `Device.WiFi.AccessPoint.{n}.Security.X_COMCAST-COM_KeyPassphrase` and the factory-default passphrase from PSM (`eRT.com.cisco.spvtg.ccsp.Device.WiFi.Radio.SSID.{n}.Passphrase`). Stores a comparison result (1 = same as default, 2 = changed from default) in `syscfg` as `IHC_pass_change`.
+  </Step>
+  <Step title="Capture SSID state">
+    Checks private SSIDs (`Device.WiFi.SSID.1.SSID`, `Device.WiFi.SSID.2.SSID`) against their default values. Stores results in `IHC_ssid_change_private`. Also checks public Xfinity hotspot SSIDs (indices 5, 6) storing results in `IHC_ssid_change_public`, and secure hotspot SSIDs (indices 9, 10) in `IHC_ssid_change_spublic`.
+  </Step>
+  <Step title="Capture client counts">
+    Reads `Device.WiFi.AccessPoint.{1,2}.AssociatedDeviceNumberOfEntries` for 2G and 5G clients, plus ethernet clients via `CcspHalExtSw_getAssociatedDevice()`. Stores counts in `syscfg` as `IHC_Clients_count` in the format `2g-N,5g-N,eth-N`.
+  </Step>
+</Steps>
+
+### Bootup-Check Mode
+
+When called with `bootup-check`, IHC compares the current state against stored baseline values and reports anomalies via T2:
+
+<Accordion title="Passphrase change detection">
+
+For each radio, `Iscli_Wap_Pass_Changed()` compares the current passphrase against the factory default. If the previous store-health recorded a non-default passphrase (old value = 2) and the current check finds it has reverted to default (return value = 1), it reports:
+
+```
+IHC:AuthenticationConfigChanged_WAPInstance2.4G  TRUE
+IHC:AuthenticationConfigChanged_WAPInstance5G    TRUE
+IHC:AuthenticationConfigChanged_WAPInstance6G    TRUE  (XB8 only)
+```
+
+</Accordion>
+
+<Accordion title="SSID change detection">
+
+`IS_SSID_Change_Private()` detects if a private SSID that was previously customized has been reset to the factory default. Reports via T2:
+
+```
+IHC:SSIDChanged_WAPInstance2.4G_PRIV    TRUE
+IHC:SSIDChanged_WAPInstance5G_PRIV      TRUE
+IHC:SSIDChanged_WAPInstance2.4G_PUBLIC  TRUE
+IHC:SSIDChanged_WAPInstance5G_PUBLIC    TRUE
+IHC:SSIDChanged_WAPInstance2.4G_SPUBLIC TRUE
+IHC:SSIDChanged_WAPInstance5G_SPUBLIC   TRUE
+```
+
+For public hotspot SSIDs, `OutOfService` is treated as the unconfigured/default state.
+
+</Accordion>
+
+<Accordion title="Client count anomaly detection">
+
+`Check_ConnCli_Count()` compares current client counts against the stored baseline. It reports:
+
+- **Zero clients** when a radio that previously had clients now has none:
+  ```
+  IHC:ConnectedPrivateClientsZero_Radio2.4G  TRUE
+  IHC:ConnectedPrivateClientsZero_Radio5G    TRUE
+  IHC:ConnectedPrivateClientsZero_RadioETH   TRUE
+  ```
+- **Below 60%** when the current count dropped to below 60% of the previous count (but is not zero):
+  ```
+  IHC:ConnectedPrivateClientsBelow60P_Radio2.4G  TRUE
+  IHC:ConnectedPrivateClientsBelow60P_Radio5G    TRUE
+  ```
+
+The `fnd_cli_diff()` function in `IHC_Client.c` computes this percentage:
+```c
+int fnd_cli_diff(int old_val, int new_val) {
+    float diff = 0.0;
+    if (new_val < old_val) {
+        diff = ((float)new_val / old_val) * 100;
+        return (int)diff;
+    }
+    return -1;  // no decrease
+}
+```
+
+</Accordion>
+
+## Telemetry Reporting
+
+All IHC findings are reported via the Telemetry 2.0 framework through `report_t2()` in `IHC_Client.c`:
+
+```c
+void report_t2(char *event, char type, char *val) {
+    if (type == 's') {
+        t2_event_s(event, val);   // string event
+    }
+    if (type == 'd') {
+        t2_event_d(event, atoi(val));  // numeric event
+    }
+}
+```
+
+T2 events are string-type (`'s'`) for all IHC markers, with value `"TRUE"` when the anomaly is detected.
+
+## Integration with System Startup and Recovery
+
+IHC is designed to run at two specific points in the device lifecycle:
+
+1. **Before a firmware upgrade or factory reset** — run with `store-health` to record the current known-good configuration baseline.
+2. **After device reboot** — run with `bootup-check` to detect whether configuration was corrupted or reset during the reboot.
+
+The module is invoked from scripts or by the TandD service as part of the health monitoring workflow. It does not run as a persistent daemon; instead, it performs its check and exits.
+
+<Note>
+IHC reads passphrase data including security credentials via the CCSP bus. The connection is established at startup via `ccsp_handler_init()` and cleaned up via `ccsp_handler_exit()`. Ensure the CCSP message bus (`ccsp-msg-bus.service`) is running before invoking IHC.
+</Note>
+
+<Tip>
+On XB8 platforms, IHC also checks 6 GHz radio passphrase and SSID state under `_XB8_PRODUCT_REQ_` conditional compilation. Public hotspot (Xfinity WiFi) is not checked on 6 GHz since XB8 does not support Xfinity WiFi on that band.
+</Tip>
+
+## Related Topics
+
+<CardGroup cols={2}>
+  <Card title="Health Monitoring" href="/modules/health-monitoring">
+    System health monitoring framework that coordinates IHC execution
+  </Card>
+  <Card title="Self-Heal" href="/modules/self-heal">
+    Automated recovery procedures triggered after health check failures
+  </Card>
+  <Card title="Architecture" href="/architecture">
+    Component architecture showing IHC's position in the Health Monitor group
+  </Card>
+  <Card title="Troubleshooting" href="/operations/troubleshooting">
+    How to interpret IHC T2 events and diagnose configuration anomalies
+  </Card>
+</CardGroup>

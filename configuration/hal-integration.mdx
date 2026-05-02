@@ -1,0 +1,281 @@
+---
+title: "HAL Integration Guide for RDK-B Test and Diagnostic"
+description: "Platform HAL API integration guide for RDK-B Test and Diagnostic, covering Platform, Network, and Thermal HAL APIs, call patterns, and error handling."
+---
+
+The Test and Diagnostic component interacts with hardware through the RDK-B Hardware Abstraction Layer (HAL). HAL APIs provide a stable, platform-independent interface that insulates the component from vendor-specific hardware differences. The actual implementations of these APIs are **platform-provided** — they live in vendor-supplied libraries linked at build time, not in the `test-and-diagnostic` repository itself.
+
+<Warning>
+All HAL APIs documented here are external, platform-provided implementations. The `test-and-diagnostic` source tree contains only the call sites and error-handling logic, not the HAL implementations. Symbol availability depends on your platform's HAL library version and configuration.
+</Warning>
+
+---
+
+## HAL Layer Architecture
+
+```
+┌─────────────────────────────────────────────────┐
+│           Test and Diagnostic Component          │
+│  (ssp_main.c, cosa_*_apis.c, ThermalCtrl/)       │
+└─────────────────────┬───────────────────────────┘
+                      │ Direct API calls
+┌─────────────────────▼───────────────────────────┐
+│         Platform HAL Interface Layer             │
+│   platform_hal_*()  nethal_*()  thermal_hal_*()  │
+└─────────────────────┬───────────────────────────┘
+                      │ Vendor implementation
+┌─────────────────────▼───────────────────────────┐
+│          Vendor HAL Shared Libraries             │
+│         (platform-specific, not in-tree)         │
+└─────────────────────┬───────────────────────────┘
+                      │
+┌─────────────────────▼───────────────────────────┐
+│          Linux Kernel / Driver Interfaces        │
+│    /proc/meminfo  /sys/class/thermal/  drivers   │
+└─────────────────────────────────────────────────┘
+```
+
+---
+
+## Platform HAL APIs
+
+Platform HAL functions provide access to system-level metrics that are not exposed through standard Linux interfaces or require vendor-specific logic to retrieve accurately.
+
+### `platform_hal_GetMemoryStatus()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Platform/vendor HAL (not in-tree) |
+| **Used by** | Resource Monitor, Self-Heal Engine |
+| **HAL version requirement** | Platform HAL v2.0+ |
+
+**Purpose:** Retrieves system memory statistics including total memory, free memory, and usage percentages. The resource monitor calls this function during each `MonIntervalTime` cycle to compare results against `AvgMemThreshold`.
+
+**Call context:** Invoked from the resource monitor thread on a configurable interval. Results feed directly into self-heal decision logic — if the free memory reported falls below `Device.SelfHeal.FreeMemThreshold`, the self-heal engine initiates memory recovery.
+
+**Error handling:** If the HAL call fails (non-zero return), the component logs the error and skips the threshold comparison for that cycle. Consecutive HAL failures are tracked; after a platform-configurable number of consecutive failures, the self-heal engine treats memory status as unknown and avoids triggering false-positive recovery actions.
+
+```c
+// Illustrative call pattern (not verbatim source):
+PlatformMemStatus memStatus = {0};
+int ret = platform_hal_GetMemoryStatus(&memStatus);
+if (ret != 0) {
+    CcspTraceError(("platform_hal_GetMemoryStatus failed: %d\n", ret));
+    // skip threshold check this cycle
+} else {
+    if (memStatus.free_memory < freeMemThreshold) {
+        // trigger memory recovery
+    }
+}
+```
+
+---
+
+### `platform_hal_GetCPUTemperature()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Platform/vendor HAL (not in-tree) |
+| **Used by** | ThermalControl module |
+| **Conditional** | Requires Thermal HAL support on the platform |
+
+**Purpose:** Obtains the current CPU temperature in degrees Celsius for thermal monitoring. Used by the ThermalControl module as the primary input for thermal protection decisions.
+
+**Call context:** Called from the periodic health-check loop (every 30 seconds per the README sequence diagram). The result is compared against platform-defined critical and warning thresholds. On threshold breach, `ThermalAlertEvent` is published via RBus.
+
+**Error handling:** A failed HAL call returns a sentinel error code. The ThermalControl module treats this as a data-unavailable condition and does not publish a thermal alert — avoiding false alarms from transient HAL errors. The failure is logged via `CcspTraceError`.
+
+---
+
+### `platform_hal_getSystemUptime()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Platform/vendor HAL (not in-tree) |
+| **Used by** | Health Monitor, boot diagnostics |
+
+**Purpose:** Returns the system uptime in seconds for health calculations and boot diagnostic workflows. The `updateTimeThread()` (conditionally compiled for ethwan/extender mode) uses this to validate build epoch and time synchronization state.
+
+**Error handling:** If uptime cannot be retrieved, the time update thread logs a warning and retries on the next cycle. Uptime is non-critical for most diagnostics and its unavailability does not halt the component.
+
+---
+
+## Network HAL APIs
+
+Network HAL functions give the component access to interface-level statistics and configuration capabilities that are needed for accurate diagnostics and WAN recovery.
+
+### `nethal_getInterfaceStats()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Network HAL (platform/vendor, not in-tree) |
+| **Used by** | Diagnostic Engine, WAN Connectivity Checker |
+
+**Purpose:** Collects per-interface statistics including bytes sent/received, packet counts, errors, and drops. Called by the Diagnostic Engine before executing bandwidth tests (`DownloadDiagnostics`, `UploadDiagnostics`) to establish a baseline, and after completion to calculate net throughput.
+
+**Call context:** Also called during WAN interface initialization (`CosaWanCnctvtyChk_Init_Intf()`) to validate that the named interface exists and is in an operable state before starting monitoring threads.
+
+**Error handling:**
+
+```c
+// Illustrative pattern:
+NetIfStats stats = {0};
+int ret = nethal_getInterfaceStats(interfaceName, &stats);
+if (ret != NETHAL_SUCCESS) {
+    WANCHK_LOG_ERROR("nethal_getInterfaceStats failed for %s: %d\n",
+                     interfaceName, ret);
+    // Mark interface as not configured; skip monitoring setup
+    pIPInterface->Configured = FALSE;
+    return ANSC_STATUS_FAILURE;
+}
+```
+
+---
+
+### `nethal_configureInterface()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Network HAL (platform/vendor, not in-tree) |
+| **Used by** | Self-Heal Engine, WAN recovery procedures |
+
+**Purpose:** Applies interface configuration changes during automated recovery procedures. When the self-heal engine determines that an interface reset is required (e.g., after sustained WAN connectivity failures), it calls this function to bring the interface down and back up, or to apply updated routing configuration.
+
+**Call context:** Invoked only after the self-heal engine has verified that `Device.SelfHeal.ConnectivityTest.CorrectiveAction` is `true` and the connectivity failure has persisted beyond the configured retry window.
+
+**Error handling:** Failures are logged and the recovery action is marked as failed in the self-heal state machine. The engine increments its failure counter and may escalate to a router reboot if `RouterRebootInterval` is configured and `MaxRebootCnt` has not been exceeded.
+
+<Warning>
+`nethal_configureInterface()` may cause a brief network interruption on the target interface. The WAN Connectivity Checker passive monitor threads detect this as a momentary disconnect event; this is expected and does not trigger additional corrective actions during an ongoing recovery procedure.
+</Warning>
+
+---
+
+## Thermal HAL APIs
+
+Thermal HAL functions are used exclusively by the ThermalControl module (`source/ThermalCtrl/`). They are only called on platforms that have thermal monitoring hardware and a corresponding HAL implementation.
+
+### `thermal_hal_getCurrentTemperature()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Thermal HAL (platform/vendor, not in-tree) |
+| **Used by** | ThermalControl module |
+| **Conditional** | Only if Thermal HAL is present |
+
+**Purpose:** Returns the current system temperature reading from the platform's thermal sensors. This is the primary input for all thermal threshold comparisons in the ThermalControl module.
+
+**Call context:** Called within the health monitoring event flow loop:
+
+```
+Timer (every 30s) → TandD → HealthMon → thermal_hal_getCurrentTemperature()
+                                       → compare against threshold
+                                       → if breach: publish ThermalAlertEvent
+```
+
+**Error handling:** On HAL failure, the ThermalControl module logs the error and skips the threshold check. Repeated failures increment an error counter; the module does not publish spurious thermal alerts on HAL error.
+
+---
+
+### `thermal_hal_setFanSpeed()`
+
+| Attribute | Value |
+|---|---|
+| **Provider** | Thermal HAL (platform/vendor, not in-tree) |
+| **Used by** | ThermalControl module |
+| **Conditional** | Only on platforms with controllable fans |
+
+**Purpose:** Sets fan speed in response to thermal conditions. Called by the ThermalControl module after `thermal_hal_getCurrentTemperature()` returns a value above the warning threshold. Also called when `Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable` changes state.
+
+**Fan DML integration:** The `Fan.{i}.MaxOverride` parameter (boolean, R/W) exposed through `cosa_thermal_dml.h` triggers a call to `thermal_hal_setFanSpeed()` at maximum speed when set to `true`. The `Fan.{i}.Speed` and `Fan.{i}.RotorLock` parameters reflect read-back values from the HAL.
+
+**Error handling:** Fan control failures are logged but do not trigger a system alert by themselves. The thermal protection event is still published based on temperature readings, regardless of fan control status.
+
+---
+
+## Platform-Specific Considerations
+
+<Tabs>
+  <Tab title="HAL Version Requirements">
+
+The README specifies **Platform HAL v2.0+** as the minimum requirement. Before deploying a build of Test and Diagnostic, verify:
+
+1. The platform's HAL shared libraries export all required symbols (`platform_hal_GetMemoryStatus`, `platform_hal_GetCPUTemperature`, `platform_hal_getSystemUptime`, `nethal_getInterfaceStats`, `nethal_configureInterface`).
+2. Thermal HAL symbols are only required if you are enabling thermal monitoring. On platforms without thermal hardware, the ThermalControl module code paths are inactive.
+3. HAL library paths are correctly configured in your sysroot's `pkg-config` or CMake/Makefile variables before running `./configure`.
+
+  </Tab>
+  <Tab title="Missing HAL Symbols">
+
+If a required HAL symbol is absent from the platform's libraries, the build will fail with a linker error such as:
+
+```
+undefined reference to `platform_hal_GetMemoryStatus'
+```
+
+**Resolution options:** Provide a stub implementation in your platform BSP returning a safe default, use the `--enable-resourceoptimization` build flag which conditionally guards some HAL-dependent code paths, or confirm that the correct HAL development package is installed in your build environment.
+
+  </Tab>
+  <Tab title="Interaction with Build Flags">
+
+HAL API usage is affected by certain build flags:
+
+| Build Flag | HAL Impact |
+|---|---|
+| `RESOURCE_OPTIMIZATION_ENABLED` | Guards ARP table retrieval in `cosa_diagnostic_apis.h`; `CosaDmlDiagGetARPTable()` and `CosaDmlDiagGetARPTablePriv()` are excluded from the build, removing a HAL dependency on some platforms |
+| `ENABLE_MTA` | Enables MTA-specific HAL calls for cable modem diagnostics; disable on platforms without MTA hardware |
+| `WAREHOUSE_DIAGNOSTICS_ENABLED` | May activate additional platform HAL calls specific to manufacturing test environments |
+
+See [Build Flags](/configuration/build-flags) for complete flag documentation.
+
+  </Tab>
+  <Tab title="Logging HAL Errors">
+
+All HAL errors are routed through the RDK logging framework. The component uses the following log categories:
+
+| Module | Log Category |
+|---|---|
+| WAN Connectivity | `LOG.RDK.WANCNCTVTYCHK` |
+| General TandD | `CcspTraceError()` / `CcspTraceWarning()` |
+
+To increase HAL debug verbosity during integration, set the `RDK_LOG_DEBUG` level for the relevant category in your platform's `debug.ini` configuration:
+
+```ini
+LOG.RDK.WANCNCTVTYCHK = DEBUG
+```
+
+  </Tab>
+</Tabs>
+
+---
+
+## Summary of HAL API Call Sites
+
+| HAL Function | Caller Module | Purpose |
+|---|---|---|
+| `platform_hal_GetMemoryStatus()` | Resource Monitor | Memory threshold comparison, self-heal trigger |
+| `platform_hal_GetCPUTemperature()` | ThermalControl | Thermal threshold comparison, alert publication |
+| `platform_hal_getSystemUptime()` | Health Monitor, updateTimeThread | Boot diagnostics, time validation |
+| `nethal_getInterfaceStats()` | Diagnostic Engine, WAN Connectivity Checker | Interface baseline, bandwidth measurement |
+| `nethal_configureInterface()` | Self-Heal Engine | Interface reset during WAN recovery |
+| `thermal_hal_getCurrentTemperature()` | ThermalControl | Real-time temperature monitoring |
+| `thermal_hal_setFanSpeed()` | ThermalControl | Thermal protection response |
+
+---
+
+## Related Pages
+
+<CardGroup cols={2}>
+  <Card title="Build Flags" href="/configuration/build-flags">
+    Flags that control which HAL APIs are compiled in.
+  </Card>
+  <Card title="Thermal Control Module" href="/modules/thermal-control">
+    How the ThermalControl module uses HAL data.
+  </Card>
+  <Card title="Health Monitoring Module" href="/modules/health-monitoring">
+    System health monitoring and HAL integration details.
+  </Card>
+  <Card title="Operations: Troubleshooting" href="/operations/troubleshooting">
+    Diagnosing HAL failures in deployed systems.
+  </Card>
+</CardGroup>

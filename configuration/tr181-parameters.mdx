@@ -1,0 +1,356 @@
+---
+title: "TR-181 Data Model Parameters — RDK-B TandD"
+description: "Complete TR-181 parameter reference for RDK-B Test and Diagnostic, covering Device.IP.Diagnostics, Device.SelfHeal, and Device.DeviceInfo namespaces."
+---
+
+The Test and Diagnostic component exposes a structured set of TR-181 parameters that cover three primary namespaces: network diagnostics under `Device.IP.Diagnostics`, self-healing and resource monitoring under `Device.SelfHeal`, and device management under `Device.DeviceInfo`. These parameters are registered at startup through the RBus data model layer (`DML/TAD`) and can be read or written by remote management protocols such as TR-069/CWMP, WebPA, and USP.
+
+<Note>
+Parameter values are persisted via CcspPsm (`/nvram/syscfg.db`) and the TR-181 data model XML configuration at `config/TestAndDiagnostic_arm.XML`. Structural changes to the data model require a component rebuild; runtime value changes take effect immediately.
+</Note>
+
+---
+
+## Device.IP.Diagnostics
+
+<Tabs>
+  <Tab title="IPPing">
+
+The `Device.IP.Diagnostics.IPPing` object controls and reports ICMP ping diagnostic tests. Setting `DiagnosticsState` to `Requested` triggers execution; results are populated when state transitions to `Complete`.
+
+<ParamField path="Device.IP.Diagnostics.IPPing.DiagnosticsState" type="string">
+  Controls the diagnostic lifecycle. Write `Requested` to start a ping test. The component transitions through `Requested` → running → `Complete` or `Error_*`. Read this parameter to poll for completion.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.Host" type="string">
+  Target host for the ping test. Accepts a hostname or IP address string (IPv4 or IPv6). The DML layer validates this string before queuing the diagnostic.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.NumberOfRepetitions" type="unsignedInt">
+  Number of ICMP echo request packets to send per test. Maps to the `PingCount` field used internally by the diagnostic engine thread `COSAIP_pingtest_ProcessThread()`.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.Timeout" type="unsignedInt">
+  Per-packet timeout in milliseconds. The diagnostic task (`diag_task()`) uses `pthread_timedjoin_np()` to enforce this timeout on the underlying ping operation.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.DataBlockSize" type="unsignedInt">
+  Size in bytes of the ICMP echo request payload. Controls the packet size used during the test.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.DSCP" type="unsignedInt">
+  Differentiated Services Code Point value to set in the IP header of outgoing ping packets. Used for QoS-aware diagnostics.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.SuccessCount" type="unsignedInt" readonly>
+  Number of ICMP echo replies received. Populated after the test completes and stored via `PSM_Set_Record_Value()`.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.FailureCount" type="unsignedInt" readonly>
+  Number of ICMP echo requests that did not receive a reply within the configured `Timeout`.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.AverageResponseTime" type="unsignedInt" readonly>
+  Average round-trip time in milliseconds across all successful replies.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.MinimumResponseTime" type="unsignedInt" readonly>
+  Minimum round-trip time observed across all successful replies.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.IPPing.MaximumResponseTime" type="unsignedInt" readonly>
+  Maximum round-trip time observed across all successful replies.
+</ParamField>
+
+**DML handlers** (from `cosa_ip_dml.h`): `IPPing_GetParamUlongValue`, `IPPing_SetParamUlongValue`, `IPPing_GetParamStringValue`, `IPPing_SetParamStringValue`, `IPPing_Validate`, `IPPing_Commit`, `IPPing_Rollback`.
+
+  </Tab>
+  <Tab title="TraceRoute">
+
+The `Device.IP.Diagnostics.TraceRoute` object performs hop-by-hop route tracing to a destination host.
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.DiagnosticsState" type="string">
+  Lifecycle state of the traceroute test. Set to `Requested` to initiate. Transitions to `Complete` when all hops have been resolved or `MaxHopCount` is reached.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.Host" type="string">
+  Destination host for the traceroute. Accepts a hostname or IP address.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.Timeout" type="unsignedInt">
+  Timeout in milliseconds for each probe packet sent per hop.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.DataBlockSize" type="unsignedInt">
+  Size in bytes of the probe packets used at each hop.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.MaxHopCount" type="unsignedInt">
+  Maximum number of hops (TTL limit) before the traceroute terminates. Prevents unbounded execution on unreachable hosts.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.DSCP" type="unsignedInt">
+  DSCP value applied to traceroute probe packets for QoS classification.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.ResponseTime" type="unsignedInt" readonly>
+  Total elapsed time in milliseconds for the complete traceroute operation.
+</ParamField>
+
+<ParamField path="Device.IP.Diagnostics.TraceRoute.RouteHops" type="object" readonly>
+  Table object containing one entry per discovered hop. Each entry is accessible via `Device.IP.Diagnostics.TraceRoute.RouteHops.{i}`. The `RouteHops_GetEntryCount`, `RouteHops_GetEntry`, and `RouteHops_GetParamStringValue` DML handlers (from `cosa_ip_dml.h`) populate this table.
+</ParamField>
+
+**DML handlers**: `TraceRoute_GetParamUlongValue`, `TraceRoute_SetParamUlongValue`, `TraceRoute_GetParamStringValue`, `TraceRoute_SetParamStringValue`, `TraceRoute_Validate`, `TraceRoute_Commit`, `TraceRoute_Rollback`.
+
+  </Tab>
+  <Tab title="NSLookup">
+
+The `DNS.Diagnostics.NSLookupDiagnostics` object (mapped through the TandD DML layer via `cosa_dns_dml.h`) performs DNS resolution diagnostics.
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.DiagnosticsState" type="string">
+  Lifecycle state. Set to `Requested` to trigger a DNS lookup. Transitions to `Complete` on success.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.HostName" type="string">
+  Fully-qualified domain name to resolve during the diagnostic.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.DNSServer" type="string">
+  IP address of the DNS server to query. If empty, the system default resolver is used.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.Timeout" type="unsignedInt">
+  Timeout in milliseconds for each DNS query attempt.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.NumberOfRepetitions" type="unsignedInt">
+  Number of DNS query repetitions to perform per test run.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.SuccessCount" type="unsignedInt" readonly>
+  Number of successful DNS responses received across all repetitions.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.AnswerType" type="string" readonly>
+  Type of DNS answer returned (e.g., `Authoritative`, `NonAuthoritative`, `None`).
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.HostNameReturned" type="string" readonly>
+  The hostname as returned in the DNS response, which may differ from the queried name in the case of CNAMEs.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.IPAddresses" type="string" readonly>
+  Comma-separated list of IP addresses returned in the DNS response.
+</ParamField>
+
+<ParamField path="DNS.Diagnostics.NSLookupDiagnostics.ResponseTime" type="unsignedInt" readonly>
+  Response time in milliseconds for the DNS lookup operation.
+</ParamField>
+
+Results are available per-repetition in the `DNS.Diagnostics.NSLookupDiagnostics.Result.{i}` table (DML handlers: `Result_GetEntryCount`, `Result_GetEntry`, `Result_GetParamStringValue`, `Result_GetParamUlongValue`).
+
+  </Tab>
+  <Tab title="Download / Upload">
+
+Download and upload diagnostics test end-to-end bandwidth to and from a remote server. Both objects follow the same `DiagnosticsState` lifecycle pattern.
+
+**DownloadDiagnostics** — `Device.IP.Diagnostics.DownloadDiagnostics`
+
+Key parameters (DML handlers in `cosa_ip_dml.h`: `DownloadDiagnostics_*`):
+
+| Parameter | Type | Access | Description |
+|---|---|---|---|
+| `DiagnosticsState` | string | R/W | Set to `Requested` to start; reads `Complete` when done |
+| `DownloadURL` | string | R/W | URL of the file to download for throughput measurement |
+| `DSCP` | unsignedInt | R/W | DSCP marking for download traffic |
+| `EthernetPriority` | unsignedInt | R/W | 802.1p priority for Ethernet frames |
+| `TestBytesReceived` | unsignedInt | R | Total bytes received during the test |
+| `TotalBytesReceived` | unsignedInt | R | Total bytes received on the interface during the test |
+| `ROMTime` | dateTime | R | Request-to-object-modified time (RFC 2616) |
+| `BOMTime` | dateTime | R | Begin-of-measurement time |
+| `EOMTime` | dateTime | R | End-of-measurement time |
+
+**UploadDiagnostics** — `Device.IP.Diagnostics.UploadDiagnostics`
+
+Mirrors the download object. Key additional parameters:
+
+| Parameter | Type | Access | Description |
+|---|---|---|---|
+| `UploadURL` | string | R/W | URL endpoint to upload test data to |
+| `TestFileLength` | unsignedInt | R/W | Size in bytes of the generated test payload |
+| `TotalBytesSent` | unsignedInt | R | Total bytes sent during the test |
+
+  </Tab>
+</Tabs>
+
+---
+
+## Device.SelfHeal
+
+<Tabs>
+  <Tab title="Top-Level">
+
+Top-level parameters of the `Device.SelfHeal` object (defined in the `COSA_DATAMODEL_SELFHEAL_CLASS_CONTENT` macro in `cosa_selfheal_apis.h`):
+
+<ParamField path="Device.SelfHeal.Enable" type="boolean">
+  Master enable/disable for the entire self-healing subsystem. When `false`, all connectivity tests, resource monitoring, and corrective actions are suspended.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.DNSPingTest_Enable" type="boolean">
+  Enables DNS-based ping tests as part of the self-heal connectivity check. When enabled, the component periodically resolves `DNSPingTest_URL` to validate DNS and connectivity simultaneously.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.DNSPingTest_URL" type="string">
+  URL (up to 512 characters) used for DNS-based ping testing when `DNSPingTest_Enable` is `true`. Defaults are typically set at platform level.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.DiagnosticMode" type="boolean">
+  Activates enhanced diagnostic logging and extended health checks. Controlled via `CosaDmlModifySelfHealDiagnosticModeStatus()`.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.MaxRebootCnt" type="unsignedInt">
+  Maximum number of automatic reboots the self-heal engine will perform before ceasing corrective reboot actions to prevent reboot loops.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.MaxResetCnt" type="unsignedInt">
+  Maximum number of factory or subsystem resets the self-heal engine will trigger before halting reset-based recovery.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.FreeMemThreshold" type="unsignedInt">
+  Minimum free memory in kilobytes below which the self-heal engine triggers memory recovery actions such as service restarts or cache clearing.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.MemFragThreshold" type="unsignedInt">
+  Memory fragmentation percentage threshold. When fragmentation exceeds this value, the `CpuMemFrag` module initiates defragmentation procedures.
+</ParamField>
+
+  </Tab>
+  <Tab title="ConnectivityTest">
+
+Parameters under `Device.SelfHeal.ConnectivityTest` control how the self-heal engine probes for connectivity (struct `COSA_DML_CONNECTIVITY_TEST` in `cosa_selfheal_apis.h`):
+
+<ParamField path="Device.SelfHeal.ConnectivityTest.CorrectiveAction" type="boolean">
+  When `true`, the self-heal engine is authorized to take corrective actions (interface restarts, service recovery) upon repeated ping failures. When `false`, it only logs failures.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ConnectivityTest.PingInterval" type="unsignedInt">
+  Interval in seconds between periodic connectivity ping tests. The minimum is 15 seconds; the default access interval is defined as `COSA_DML_SELFHEAL_PINGSERVER_ACCESS_INTERVAL` (60 seconds) in `cosa_selfheal_apis.h`.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ConnectivityTest.PingCount" type="unsignedInt">
+  Number of ICMP echo requests to send during each connectivity check cycle.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ConnectivityTest.WaitTime" type="unsignedInt">
+  Time in seconds the engine waits for ping responses before declaring the test failed.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ConnectivityTest.MinPingServer" type="unsignedInt">
+  Minimum number of ping servers from `PingServerList` that must respond successfully for the connectivity test to be considered passing.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ConnectivityTest.RouterRebootInterval" type="int">
+  Interval in minutes between automatic router reboots triggered by persistent connectivity failures. A value of `0` disables router-reboot recovery.
+</ParamField>
+
+**Ping server tables** are managed through:
+- `Device.SelfHeal.ConnectivityTest.PingServerList.IPv4PingServerTable.{i}.IPv4PingServerURI` (up to 256 chars)
+- `Device.SelfHeal.ConnectivityTest.PingServerList.IPv6PingServerTable.{i}.IPv6PingServerURI` (up to 256 chars)
+
+DML handlers: `IPv4PingServerTable_*` and `IPv6PingServerTable_*` from `cosa_selfheal_dml.h`.
+
+  </Tab>
+  <Tab title="ResourceMonitor">
+
+Parameters under `Device.SelfHeal.ResourceMonitor` control CPU and memory threshold monitoring (struct `COSA_DML_RESOUCE_MONITOR` in `cosa_selfheal_apis.h`):
+
+<ParamField path="Device.SelfHeal.ResourceMonitor.MonIntervalTime" type="unsignedInt">
+  Monitoring interval in seconds between resource usage samples. The resource monitor thread samples CPU and memory at this cadence and computes rolling averages.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ResourceMonitor.AvgCpuThreshold" type="unsignedInt">
+  Average CPU utilization percentage threshold. Sustained CPU usage above this value triggers resource conservation mode and self-heal alerting.
+</ParamField>
+
+<ParamField path="Device.SelfHeal.ResourceMonitor.AvgMemThreshold" type="unsignedInt">
+  Average memory utilization percentage threshold. Sustained memory usage above this value triggers memory recovery procedures.
+</ParamField>
+
+The `X_RDKCENTRAL-COM_UsageComputeWindow` parameter on this object is the RBus event topic for `SelfHealActionEvent` — see [RBus Events](/configuration/rbus-events) for details.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Device.DeviceInfo
+
+<Tabs>
+  <Tab title="Log Upload">
+
+<ParamField path="Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.Logging.xOpsDMUploadLogsNow" type="boolean">
+  Writing `true` to this parameter triggers an immediate device log upload to the configured log server. This is the RBus event topic for `DeviceHealthEvent` — subscribing components (CcspPandM, Telemetry, WebUI) receive the event when the TandD component publishes a health-threshold violation or critical failure. The event path is registered under the `Device.DeviceInfo.X_RDKCENTRAL-COM_xOpsDeviceMgmt.` namespace.
+</ParamField>
+
+  </Tab>
+  <Tab title="Thermal Protection">
+
+<ParamField path="Device.DeviceInfo.X_RDKCENTRAL-COM_ThermalProtection.Enable" type="boolean">
+  Master enable for the thermal protection subsystem. When `true`, the ThermalControl module actively monitors temperature via the Thermal HAL and enforces fan speed and throttling policies. This parameter is also the RBus event topic for `ThermalAlertEvent` — all middleware components are notified when temperature thresholds are breached.
+</ParamField>
+
+The fan control DML object (`cosa_thermal_dml.h`) exposes per-fan parameters:
+
+| Parameter | Type | Access | Description |
+|---|---|---|---|
+| `Fan.{i}.Status` | boolean | R | Whether the fan is operational (`fanInfo_t.status`) |
+| `Fan.{i}.Speed` | unsignedInt | R | Current fan speed reading (`fanInfo_t.speed`) |
+| `Fan.{i}.RotorLock` | unsignedInt | R | Rotor lock status indicator (`fanInfo_t.rotorLock`) |
+| `Fan.{i}.MaxOverride` | boolean | R/W | Force the fan to run at maximum speed (`fanInfo_t.maxOverride`) |
+
+DML handlers: `Fan_GetParamBoolValue`, `Fan_SetParamBoolValue`, `Fan_GetParamUlongValue`, `Fan_Validate`, `Fan_Commit`, `Fan_Rollback`.
+
+  </Tab>
+  <Tab title="WAN Connectivity">
+
+WAN connectivity checker parameters live under `Device.Diagnostics.X_RDK_DNSInternet`:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `WANInterface.{i}.Enable` | boolean | `true` | Enable monitoring on this WAN interface |
+| `WANInterface.{i}.PassiveMonitor` | boolean | `true` (primary) | Enable passive (event-driven) connectivity monitoring |
+| `WANInterface.{i}.PassiveMonitorTimeout` | unsignedInt | `12000` ms | Timeout for passive monitor probes |
+| `WANInterface.{i}.ActiveMonitor` | boolean | `true` (primary) | Enable active (periodic polling) connectivity monitoring |
+| `WANInterface.{i}.ActiveMonitorInterval` | unsignedInt | `12000` ms | Interval between active monitor probes |
+| `WANInterface.{i}.QueryNow` | boolean | `false` | Trigger an immediate on-demand connectivity query |
+| `WANInterface.{i}.QueryTimeout` | unsignedInt | `10000` ms | Timeout for on-demand queries |
+| `WANInterface.{i}.QueryRetry` | unsignedInt | `1` | Number of retries for on-demand queries |
+| `WANInterface.{i}.RecordType` | string | `"A+AAAA"` | DNS record types to query (`A`, `AAAA`, or `A+AAAA`) |
+| `WANInterface.{i}.ServerType` | string | `"IPv4+IPv6"` | DNS server type preference |
+| `WANInterface.{i}.MonitorResult` | unsignedInt | — | Current monitor result: `0`=Unknown, `1`=Connected, `2`=Disconnected |
+| `WANInterface.{i}.QueryNowResult` | unsignedInt | — | On-demand query result: `0`=Unknown, `1`=Connected, `2`=Disconnected, `3`=Busy |
+
+Test URLs are managed through `Device.Diagnostics.X_RDK_DNSInternet.TestURL.{i}.TestURL`. The default test URL is `www.google.com` (`DEFAULT_URL` in `cosa_wanconnectivity_apis.h`).
+
+  </Tab>
+</Tabs>
+
+---
+
+## Related Pages
+
+<CardGroup cols={2}>
+  <Card title="Build Flags" href="/configuration/build-flags">
+    Configure-time feature flags that affect parameter availability.
+  </Card>
+  <Card title="RBus Events" href="/configuration/rbus-events">
+    How TR-181 parameters map to published RBus events.
+  </Card>
+  <Card title="Self-Heal Module" href="/modules/self-heal">
+    Architecture of the self-healing engine.
+  </Card>
+  <Card title="Diagnostic Engine" href="/modules/diagnostic-engine">
+    How diagnostic state machines execute tests.
+  </Card>
+</CardGroup>
